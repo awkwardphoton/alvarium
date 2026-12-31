@@ -64,6 +64,10 @@ if [[ "${1:-iso}" != disk ]] && ! compgen -G "$dir/alvarium-*.iso" >/dev/null; t
     tell "No ISO yet. Put an alvarium-*.iso in $dir, or run scripts/install-vm-launcher --iso FILE."
     exit 1
 fi
+if pgrep -f -- "file=$dir/vm/disk.qcow2" >/dev/null; then
+    tell "The Alvarium VM is already running. Shut it down or close its window first."
+    exit 1
+fi
 printf '\n== %s alvarium-vm %s\n' "$(date '+%F %T')" "${1:-iso}" >> "$log"
 if ! ALVARIUM_VM_DIR="$dir" python3 "$dir/test-iso" "${arguments[@]}" >> "$log" 2>&1; then
     tell "The VM stopped with an error: $(tail -n 1 "$log")"
