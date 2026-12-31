@@ -13,8 +13,11 @@
 # takes the space it uses) and UEFI variables. It doesn't depend on this
 # checkout once installed.
 #
-# The entry opens the newest ISO. Its other actions (right-click it) boot the
-# disk the VM installed to, or start again with a blank disk.
+# The entry starts the VM like a computer with the stick in: its disk boots
+# first, and the newest ISO only while the disk is blank. So Restart at the end
+# of an install goes to the installed system, as if you'd taken the stick out.
+# Its other actions (right-click it) boot only the installed disk, or start
+# again with a blank disk (and so the installer).
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 dir="${ALVARIUM_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/alvarium-vm}"
@@ -56,8 +59,8 @@ log="$dir/launcher.log"
 tell() { notify-send --app-name="Alvarium VM" --icon="$dir/icon.svg" "Alvarium VM" "$1" 2>/dev/null || printf '%s\n' "$1" >&2; }
 case "${1:-iso}" in
     disk) arguments=(--disk) ;;
-    fresh) arguments=(--fresh) ;;
-    iso) arguments=() ;;
+    fresh) arguments=(--fresh --disk-first) ;;
+    iso) arguments=(--disk-first) ;;
     *) echo "usage: alvarium-vm [iso|disk|fresh]" >&2; exit 1 ;;
 esac
 if [[ "${1:-iso}" != disk ]] && ! compgen -G "$dir/alvarium-*.iso" >/dev/null; then
