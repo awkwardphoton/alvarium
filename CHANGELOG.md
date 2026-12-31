@@ -4,9 +4,10 @@ Each release is a tag on `main` (v1.0, v1.1, …) named after a plant, in
 alphabetical order. `scripts/release` takes a version's notes from its section
 here for the GitHub release, which also carries the install ISO.
 
-## Alvarium 1.0 · Aloe
+## Alvarium 1.0 · Agapanthus
 
-The first public release, after the rename from Strix.
+The first public release, after the rename from Strix, with agapanthus as
+the default wallpaper.
 
 - A Material 3 Expressive desktop shell for Hyprland: top bar, shelf, Quick
   Settings, notifications, lock and login screens, and colors from your wallpaper.
