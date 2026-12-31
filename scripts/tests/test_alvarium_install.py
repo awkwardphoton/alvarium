@@ -181,7 +181,7 @@ class Releases(unittest.TestCase):
         def fetch(url):
             asked.append(url)
             return [
-                {'tag_name': 'v1.0', 'name': 'Alvarium 1.0 · Aloe', 'published_at': '2027-01-01T00:00:00Z', 'prerelease': False},
+                {'tag_name': 'v1.0', 'name': 'Alvarium 1.0 · Agapanthus', 'published_at': '2027-01-01T00:00:00Z', 'prerelease': False},
                 {'tag_name': 'v1.2', 'name': 'Alvarium 1.2 · Cactus', 'published_at': '2027-03-01T00:00:00Z', 'prerelease': True},
                 {'tag_name': 'v1.1', 'name': 'Alvarium 1.1 · Begonia', 'published_at': '2027-02-01T00:00:00Z', 'prerelease': False},
                 {'tag_name': 'v9', 'name': 'Draft', 'published_at': None, 'draft': True},

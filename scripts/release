@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Make an Alvarium release: a tag v1.0, v1.1, ... on main, named after a plant
-in alphabetical order ("Alvarium 1.0 · Aloe", "Alvarium 1.1 · Begonia"), and a
+in alphabetical order ("Alvarium 1.0 · Agapanthus", "Alvarium 1.1 · Begonia"), and a
 GitHub release with that version's CHANGELOG.md notes and the install ISO.
 
   scripts/release next [--major]     print the next version, tag and title
@@ -29,7 +29,7 @@ CHANGELOG = ROOT / 'CHANGELOG.md'
 TAG = re.compile(r'^v(\d+)\.(\d+)$')
 # Two plants a letter, A to Z; the second row starts after Zinnia.
 PLANTS = [
-    'Aloe', 'Begonia', 'Cactus', 'Dahlia', 'Echeveria', 'Fern', 'Gardenia', 'Hosta', 'Iris', 'Jasmine',
+    'Agapanthus', 'Begonia', 'Cactus', 'Dahlia', 'Echeveria', 'Fern', 'Gardenia', 'Hosta', 'Iris', 'Jasmine',
     'Kalanchoe', 'Lavender', 'Monstera', 'Nasturtium', 'Orchid', 'Peperomia', 'Quince', 'Rosemary', 'Sage',
     'Tulip', 'Ulmus', 'Violet', 'Wisteria', 'Xanthosoma', 'Yucca', 'Zinnia',
     'Agave', 'Bamboo', 'Calathea', 'Daisy', 'Elder', 'Fuchsia', 'Geranium', 'Heather', 'Ivy', 'Juniper',
