@@ -5,10 +5,11 @@ import Quickshell
 import "../.."
 import "../../components" as UI
 
-// What the install ISO shows behind the installer window: the default
-// wallpaper, assets/wallpapers/default.jpg (the installer's colors are made
-// from it when the ISO is built), or the image ALVARIUM_INSTALLER_WALLPAPER
-// names. Without one, a light backdrop of Alvarium shapes, turning slowly.
+// What the install ISO shows behind the installer window: its own wallpaper,
+// the light wave in assets/wallpapers/installer.png (the installer's colors are
+// made from it when the ISO is built), or the image ALVARIUM_INSTALLER_WALLPAPER
+// names. A release picked on the GitHub step brings its own default.jpg, which
+// fades in over it. Without one, a light backdrop of Alvarium shapes, turning slowly.
 Rectangle {
     id: root
     readonly property string wallpaper: Quickshell.env("ALVARIUM_INSTALLER_WALLPAPER") || ""
@@ -68,7 +69,7 @@ Rectangle {
         id: wallpaperImage
         anchors.fill: parent
         visible: status === Image.Ready
-        source: root.wallpaper ? "file://" + root.wallpaper : Qt.resolvedUrl("../../assets/wallpapers/default.jpg")
+        source: root.wallpaper ? "file://" + root.wallpaper : Qt.resolvedUrl("../../assets/wallpapers/installer.png")
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         sourceSize: Qt.size(root.width, root.height)
