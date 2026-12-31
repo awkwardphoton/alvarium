@@ -17,6 +17,10 @@
 #
 # Test it with scripts/test-iso.
 set -euo pipefail
+# The whole build is one block, so bash reads it all before running any of it:
+# a git checkout or edit during the build (which takes a while) can't change
+# what is left to run.
+{
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$root/iso/out"
 work=/var/tmp/alvarium-iso
@@ -144,3 +148,5 @@ iso="$(ls -t "$out"/alvarium-*.iso | head -n1)"
 rm -rf -- "$work"
 say "Built $iso ($(du -h "$iso" | cut -f1))"
 echo "Try it in a VM: scripts/test-iso $iso"
+exit
+}
