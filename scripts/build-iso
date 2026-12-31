@@ -83,9 +83,12 @@ python3 -c 'import json, sys; print(json.dumps({"commit": sys.argv[1], "tag": sy
     > "$alvarium/.alvarium-version"
 printf '    %d files, %d executable\n' "$(find "$alvarium" -type f | wc -l)" "${#executables[@]}"
 
-say "Making the installer's colors from assets/wallpapers/default.jpg"
-# The installer's palette comes from the default wallpaper, so changing that
-# image changes the ISO's colors. The colors venv also goes on the ISO, as
+say "Making the installer's colors from assets/wallpapers/installer.png"
+# The installer starts on its own wallpaper, the light wave in
+# assets/wallpapers/installer.png, and its palette comes from that image.
+# Each release's wallpaper (assets/wallpapers/default.jpg) is downloaded with
+# the release on the GitHub step, and the installer recolors itself from it.
+# The colors venv also goes on the ISO, as
 # /opt/alvarium/.venv-colors, so the installer can recolor itself from the
 # wallpaper of a release you pick on the GitHub step.
 install -d -o "$owner" "$work/colors-venv"
@@ -93,7 +96,7 @@ as_owner python3 -m venv "$work/colors-venv"
 as_owner "$work/colors-venv/bin/pip" install -q --disable-pip-version-check -r "$root/scripts/color-requirements.txt"
 cp -a "$work/colors-venv" "$alvarium/.venv-colors"
 colors_python="$work/colors-venv/bin/python"
-as_owner "$colors_python" "$root/scripts/dynamic-colors.py" --artwork "$root/assets/wallpapers/default.jpg" > "$work/installer-palette.json"
+as_owner "$colors_python" "$root/scripts/dynamic-colors.py" --artwork "$root/assets/wallpapers/installer.png" > "$work/installer-palette.json"
 python3 -c 'import json, sys; json.load(open(sys.argv[1]))["schemes"]["light"]["primary"]' "$work/installer-palette.json" \
     || { echo "Could not make the installer's colors" >&2; exit 1; }
 install -Dm644 "$work/installer-palette.json" "$airootfs/etc/alvarium/installer-palette.json"

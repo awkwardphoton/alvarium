@@ -3,7 +3,7 @@
 # offscreen and check for unresolved colors, a missing wallpaper and broken
 # account flows. Screenshots go to OUT_DIR (default /tmp/alvarium-login-render).
 # An optional WALLPAPER replaces the exported one, e.g. to check the clock tone:
-#   scripts/render-login OUT_DIR assets/wallpapers/alvarium-light-1920x1080.png
+#   scripts/render-login OUT_DIR assets/wallpapers/installer.png
 # Software rendering skips the blur and shadow effects; everything else matches.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

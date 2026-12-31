@@ -103,8 +103,8 @@ Scope {
     }
     Process { id: keymap }
 
-    // On the ISO the colors come from the default wallpaper: scripts/build-iso
-    // makes this palette from assets/wallpapers/default.jpg. It is only shown
+    // On the ISO the colors come from the installer's wallpaper: scripts/build-iso
+    // makes this palette from assets/wallpapers/installer.png. It is only shown
     // here, never written out as the GTK or kitty theme.
     FileView {
         path: root.systemMode ? Quickshell.env("ALVARIUM_INSTALLER_PALETTE") || "/etc/alvarium/installer-palette.json" : ""
