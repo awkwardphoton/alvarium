@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Choose a random wallpaper from ~/Pictures/Wallpapers and apply it with awww."""
+"""Choose a random wallpaper from ~/Pictures/Wallpapers and apply it with awww.
+With nothing there yet (a new account), it uses the release's own wallpaper,
+assets/wallpapers/default.jpg."""
 import argparse
 import fcntl
 import json
@@ -12,6 +14,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+# Each release brings its own; a new account starts on it.
+DEFAULT_WALLPAPER = ROOT / "assets/wallpapers/default.jpg"
 
 
 def wallpaper_transition():
@@ -72,6 +76,8 @@ def main():
     else:
         images = sorted(path.resolve() for path in directory.rglob("*")
                         if path.is_file() and path.suffix.lower() in extensions)
+    if not images and DEFAULT_WALLPAPER.is_file():
+        images = [DEFAULT_WALLPAPER.resolve()]
     if not images:
         print(f"No wallpaper images found in {directory}. Add images to this folder first.", file=sys.stderr)
         return 1
