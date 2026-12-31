@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Read and write the character cards the assistant can talk as.
+
+    assistant-characters list FOLDER [FOLDER ...]
+    assistant-characters save CARD_FILE FIELDS_JSON
+    assistant-characters create FOLDER FIELDS_JSON
+
+Reads SillyTavern-style cards: V2/V3 JSON files, and PNG images with the card
+in a "ccv3" or "chara" text chunk (base64 JSON). list prints one JSON array of
+{id, name, description, personality, scenario, firstMessage, examples,
+systemPrompt, postHistory, avatar, tags}, sorted by name; unreadable files are
+skipped, and backups (names containing "backup") are left out.
+
+save writes those fields back into the card, keeping everything else it holds
+(a PNG keeps its picture), after copying the original once to
+NAME.backup-before-alvarium.EXT. create writes a new V2 JSON card into FOLDER.
+Both print the card's path.
+"""
+import base64
+import json
+import pathlib
+import re
+import shutil
+import struct
+import sys
+import zlib
+
+FIELDS = {"name": "name", "description": "description", "personality": "personality", "scenario": "scenario",
+          "firstMessage": "first_mes", "examples": "mes_example", "systemPrompt": "system_prompt",
+          "postHistory": "post_history_instructions"}
+
+
+def png_card(path):
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    chunks = {}
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[offset:offset + 8])
+        body = data[offset + 8:offset + 8 + length]
+        offset += 12 + length
+        if kind == b"tEXt":
+            key, _, value = body.partition(b"\0")
+            chunks[key.decode("latin-1")] = value
+        elif kind == b"zTXt":
+            key, _, value = body.partition(b"\0")
+            chunks[key.decode("latin-1")] = zlib.decompress(value[1:])
+        elif kind == b"iTXt":
+            key, _, rest = body.partition(b"\0")
+            compressed, rest = rest[0], rest[2:]
+            _, _, rest = rest.partition(b"\0")
+            _, _, text = rest.partition(b"\0")
+            chunks[key.decode("latin-1")] = zlib.decompress(text) if compressed else text
+        elif kind == b"IEND":
+            break
+    for key in ("ccv3", "chara"):
+        if key in chunks:
+            return json.loads(base64.b64decode(chunks[key]).decode("utf-8"))
+    return None
+
+
+def normalise(card, path, avatar):
+    data = card.get("data") if isinstance(card.get("data"), dict) else card
+    name = (data.get("name") or card.get("char_name") or path.stem).strip()
+    def text(*keys):
+        for key in keys:
+            value = data.get(key) or card.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+    return {
+        "id": str(path),
+        "name": name,
+        "description": text("description", "char_persona"),
+        "personality": text("personality"),
+        "scenario": text("scenario", "world_scenario"),
+        "firstMessage": text("first_mes", "char_greeting"),
+        "examples": text("mes_example", "example_dialogue"),
+        "systemPrompt": text("system_prompt"),
+        "postHistory": text("post_history_instructions"),
+        "avatar": avatar,
+        "tags": [tag for tag in data.get("tags") or [] if isinstance(tag, str)][:8],
+    }
+
+
+def chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+
+def write_png(path, card):
+    """Replaces the card chunks in a PNG, keeping the image."""
+    data = path.read_bytes()
+    out = [data[:8]]
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[offset:offset + 8])
+        whole = data[offset:offset + 12 + length]
+        offset += 12 + length
+        if kind in (b"tEXt", b"zTXt", b"iTXt") and whole[8:].split(b"\0", 1)[0] in (b"chara", b"ccv3"):
+            continue
+        if kind == b"IEND":
+            v2 = dict(card, spec="chara_card_v2", spec_version="2.0")
+            v3 = dict(card, spec="chara_card_v3", spec_version="3.0")
+            out.append(chunk(b"tEXt", b"chara\0" + base64.b64encode(json.dumps(v2).encode())))
+            out.append(chunk(b"tEXt", b"ccv3\0" + base64.b64encode(json.dumps(v3).encode())))
+        out.append(whole)
+        if kind == b"IEND":
+            break
+    path.write_bytes(b"".join(out))
+
+
+def apply_fields(card, fields):
+    card = dict(card)
+    data = dict(card.get("data") if isinstance(card.get("data"), dict) else {})
+    for key, target in FIELDS.items():
+        if isinstance(fields.get(key), str):
+            data[target] = fields[key]
+    card["data"] = data
+    card.setdefault("spec", "chara_card_v2")
+    card.setdefault("spec_version", "2.0")
+    return card
+
+
+def save(path, fields):
+    path = pathlib.Path(path)
+    backup = path.with_name(path.stem + ".backup-before-alvarium" + path.suffix)
+    if not backup.exists():
+        shutil.copy2(path, backup)
+    if path.suffix.lower() == ".png":
+        write_png(path, apply_fields(png_card(path) or {}, fields))
+    else:
+        card = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(apply_fields(card, fields), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(path)
+
+
+def create(folder, fields):
+    folder = pathlib.Path(folder).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^\w -]+", "", fields.get("name") or "").strip() or "Character"
+    path = folder / (stem + ".json")
+    number = 2
+    while path.exists():
+        path = folder / f"{stem} {number}.json"
+        number += 1
+    card = apply_fields({"spec": "chara_card_v2", "spec_version": "2.0", "data": {"tags": [], "alternate_greetings": [], "extensions": {}}}, fields)
+    path.write_text(json.dumps(card, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(path)
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else "list"
+    if command == "save":
+        save(sys.argv[2], json.loads(sys.argv[3]))
+        return
+    if command == "create":
+        create(sys.argv[2], json.loads(sys.argv[3]))
+        return
+    cards = []
+    for folder in sys.argv[2:]:
+        folder = pathlib.Path(folder).expanduser()
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            if "backup" in path.name.lower() or path.suffix.lower() not in (".json", ".png"):
+                continue
+            try:
+                if path.suffix.lower() == ".png":
+                    card, avatar = png_card(path), str(path)
+                else:
+                    card, avatar = json.loads(path.read_text(encoding="utf-8")), None
+                    # A PNG beside the JSON with the same name is its picture.
+                    picture = path.with_suffix(".png")
+                    avatar = str(picture) if picture.exists() else None
+                if isinstance(card, dict):
+                    cards.append(normalise(card, path, avatar))
+            except (OSError, ValueError, zlib.error, struct.error, UnicodeDecodeError):
+                continue
+    cards.sort(key=lambda card: card["name"].lower())
+    json.dump(cards, sys.stdout)
+    print()
+
+
+if __name__ == "__main__":
+    main()

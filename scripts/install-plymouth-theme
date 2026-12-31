@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Install the Alvarium boot splash (stage 1 of the Alvarium boot) on its own boot entry.
+#
+# Nothing about the normal boot changes: the splash gets its own initramfs (an
+# extra 'alvarium' preset in linux.preset) and its own systemd-boot entry, and the
+# next boot only is pointed at it. If that boot hangs, power-cycling returns to the
+# normal entry. Once a splash boot works, make it the default with --make-default.
+#
+#   scripts/install-plymouth-theme                 install, and boot the splash once
+#   scripts/install-plymouth-theme --make-default  after a good splash boot
+#   scripts/uninstall-plymouth-theme               remove it all again
+#
+# The Alvarium ISO runs it on a new system (in arch-chroot) with --new-system:
+# no prompts, and the splash entry becomes the default by itself the first
+# time someone logs in after a splash boot, so a boot that hangs never does.
+# --palette FILE takes the colours from a dynamic-colors palette (the ISO
+# passes the one made from the release's default wallpaper).
+#
+# Re-run after changing the wallpaper or motion settings: colours and frames are
+# baked into the splash initramfs.
+set -euo pipefail
+if (( EUID != 0 )); then
+    exec sudo -- "$0" "$@"
+fi
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+new_system=0
+palette=()
+make_default=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --make-default) make_default=1; shift ;;
+        --new-system) new_system=1; shift ;;
+        --palette) palette=(--palette "${2:?--palette needs a file}"); shift 2 ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; exit 1 ;;
+    esac
+done
+entry_name=alvarium-splash.conf
+entry=/boot/loader/entries/$entry_name
+preset=/etc/mkinitcpio.d/linux.preset
+image=/boot/initramfs-linux-alvarium.img
+
+if (( make_default )); then
+    if [[ ! -f "$entry" ]]; then
+        printf 'The splash is not installed. No changes made.\n' >&2
+        exit 1
+    fi
+    bootctl set-default "$entry_name"
+    printf 'The splash entry is now the default. "Arch Linux" stays in the boot menu as a fallback.\n'
+    exit 0
+fi
+
+base_entry=/boot/loader/entries/arch.conf
+if [[ ! -f "$base_entry" ]]; then
+    # archinstall names its entries after the install date: use the one that
+    # boots the normal initramfs (not the fallback).
+    for candidate in /boot/loader/entries/*.conf; do
+        [[ "$candidate" == "$entry" ]] && continue
+        if grep -Eq '^initrd[[:space:]]+/initramfs-linux\.img' "$candidate" 2>/dev/null; then
+            base_entry=$candidate
+            break
+        fi
+    done
+fi
+if [[ ! -f "$base_entry" || ! -f "$preset" ]]; then
+    printf 'Expected %s and %s. No changes made.\n' "$base_entry" "$preset" >&2
+    exit 1
+fi
+# A computer set up before the rename to Alvarium has the Strix splash (its own
+# boot entry, initramfs and theme). It is left exactly as it is: installing a
+# second splash next to it would change the boot that already works.
+if [[ -e /boot/loader/entries/strix-splash.conf || -d /usr/share/plymouth/themes/strix ]]; then
+    printf 'The Strix boot splash is installed and stays as it is. No changes made.\n' >&2
+    exit 1
+fi
+# Earlier versions of this installer changed the normal boot; undo that first.
+if [[ -e /etc/mkinitcpio.conf.d/alvarium-plymouth.conf || -e /etc/systemd/system/plymouth-quit.service.d/alvarium-retain-splash.conf ]]; then
+    printf 'Found changes from the earlier splash installer. Run scripts/uninstall-plymouth-theme first.\n' >&2
+    exit 1
+fi
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+python3 "$root/scripts/export-plymouth-theme" "${palette[@]}" "$stage/alvarium"
+if (( new_system )); then
+    pacman -S --needed --noconfirm plymouth
+else
+    pacman -S --needed plymouth
+fi
+
+backup=/var/backups/alvarium-plymouth
+install -d "$backup"
+if [[ ! -f "$backup/linux.preset" ]]; then cp -a "$preset" "$backup/linux.preset"; fi
+if [[ -f /etc/plymouth/plymouthd.conf && ! -f "$backup/plymouthd.conf" ]]; then cp -a /etc/plymouth/plymouthd.conf "$backup/plymouthd.conf"; fi
+
+# Theme.
+rm -rf /usr/share/plymouth/themes/alvarium
+cp -a "$stage/alvarium" /usr/share/plymouth/themes/alvarium
+chown -R root:root /usr/share/plymouth/themes/alvarium
+chmod -R a+rX,go-w /usr/share/plymouth/themes/alvarium
+install -d /etc/plymouth
+cat > /etc/plymouth/plymouthd.conf <<'CONFIG'
+[Daemon]
+Theme=alvarium
+ShowDelay=0
+CONFIG
+
+# Splash initramfs: the normal mkinitcpio configuration plus the plymouth hook.
+cat > /etc/mkinitcpio-alvarium.conf <<'CONFIG'
+# Added by Alvarium scripts/install-plymouth-theme: the splash entry's initramfs.
+source /etc/mkinitcpio.conf
+for _alvarium_file in /etc/mkinitcpio.conf.d/*.conf; do
+    [[ -f "$_alvarium_file" ]] && source "$_alvarium_file"
+done
+_alvarium_hooks=()
+_alvarium_added=0
+for _alvarium_hook in "${HOOKS[@]}"; do
+    [[ "$_alvarium_hook" == plymouth ]] && continue
+    _alvarium_hooks+=("$_alvarium_hook")
+    if (( !_alvarium_added )) && [[ "$_alvarium_hook" == systemd || "$_alvarium_hook" == udev ]]; then
+        _alvarium_hooks+=(plymouth)
+        _alvarium_added=1
+    fi
+done
+HOOKS=("${_alvarium_hooks[@]}")
+unset _alvarium_hooks _alvarium_added _alvarium_hook _alvarium_file
+CONFIG
+# Build only the splash image now; the normal initramfs is left alone. It is about
+# as large as the normal one, so make sure /boot has room for it.
+need=$(( $(stat -c %s /boot/initramfs-linux.img) * 3 / 2 / 1024 ))
+free=$(df --output=avail -k /boot | tail -1)
+if (( free < need )); then
+    printf '/boot needs about %d MB free for the splash initramfs. The normal boot is unchanged.\n' $(( need / 1024 )) >&2
+    exit 1
+fi
+if ! mkinitcpio -c /etc/mkinitcpio-alvarium.conf -k /boot/vmlinuz-linux -g "$image" || [[ ! -s "$image" ]]; then
+    rm -f "$image"
+    printf 'The splash initramfs did not build. The normal boot is unchanged.\n' >&2
+    exit 1
+fi
+# A preset in linux.preset is rebuilt with every kernel update, like the normal image.
+if ! grep -q '^alvarium_image=' "$preset"; then
+    sed -i -E "s/^PRESETS=\(([^)]*)\)/PRESETS=(\1 'alvarium')/" "$preset"
+    cat >> "$preset" <<CONFIG
+
+# Added by Alvarium scripts/install-plymouth-theme.
+alvarium_config="/etc/mkinitcpio-alvarium.conf"
+alvarium_image="$image"
+CONFIG
+fi
+grep -q "'alvarium'" "$preset" || { printf 'Could not add the alvarium preset to %s.\n' "$preset" >&2; exit 1; }
+
+# Boot entry: a copy of the normal one with the splash initramfs and "quiet splash".
+sed -E -e 's/^title.*/title   Arch Linux (Alvarium splash)/' \
+    -e "s#^initrd[[:space:]]+/initramfs-linux\.img#initrd  /${image##*/}#" "$base_entry" > "$stage/$entry_name"
+for word in quiet splash; do
+    if ! grep -Eq "^options\b.*(^|[[:space:]])$word([[:space:]]|$)" "$stage/$entry_name"; then
+        sed -i -E "s/^(options\b.*)$/\1 $word/" "$stage/$entry_name"
+    fi
+done
+grep -q "${image##*/}" "$stage/$entry_name" || { printf 'Could not write the splash entry. The normal boot is unchanged.\n' >&2; exit 1; }
+install -m644 "$stage/$entry_name" "$entry"
+
+# Hand-off to the greeter. Plymouth quits normally: keeping its last frame on screen
+# (--retain-splash) hung Xorg's NVIDIA driver under SDDM.
+install -Dm755 "$root/plymouth/alvarium-boot-handoff" /usr/local/lib/alvarium/alvarium-boot-handoff
+install -Dm644 "$root/plymouth/alvarium-boot-handoff.service" /etc/systemd/system/alvarium-boot-handoff.service
+# The SDDM theme reads the hand-off time from /run; greetd's Quickshell needs nothing.
+install -d /etc/sddm.conf.d
+cat > /etc/sddm.conf.d/91-alvarium-boot.conf <<'CONFIG'
+[General]
+GreeterEnvironment=QML_XHR_ALLOW_FILE_READ=1
+CONFIG
+# Keep Plymouth out of the normal entry's boot: it only starts when "splash" is given.
+install -d /etc/systemd/system/plymouth-start.service.d
+cat > /etc/systemd/system/plymouth-start.service.d/alvarium-splash-only.conf <<'CONFIG'
+[Unit]
+ConditionKernelCommandLine=splash
+CONFIG
+systemctl daemon-reload
+systemctl enable alvarium-boot-handoff.service
+
+if (( new_system )); then
+    # The first login after a splash boot shows the greeter worked: only then
+    # does the splash entry become the default.
+    install -d /var/lib/alvarium
+    : > /var/lib/alvarium/splash-unconfirmed
+    cat > /etc/systemd/system/alvarium-splash-confirm.service <<'CONFIG'
+[Unit]
+Description=Make the Alvarium boot splash the default after a good splash boot
+ConditionKernelCommandLine=splash
+ConditionPathExists=/var/lib/alvarium/splash-unconfirmed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bootctl set-default alvarium-splash.conf
+ExecStartPost=/usr/bin/rm -f /var/lib/alvarium/splash-unconfirmed
+CONFIG
+    install -d /etc/systemd/system/user@.service.d
+    cat > /etc/systemd/system/user@.service.d/alvarium-splash-confirm.conf <<'CONFIG'
+[Unit]
+Wants=alvarium-splash-confirm.service
+CONFIG
+fi
+
+if (( new_system )); then
+    # bootctl leaves EFI variables alone in a chroot: the ISO's installer
+    # points the next boot at the splash entry from outside.
+    printf '\nInstalled the Alvarium boot splash on its own entry, "Arch Linux (Alvarium splash)".\n'
+    exit 0
+fi
+bootctl set-oneshot "$entry_name"
+printf '\nInstalled the Alvarium boot splash on its own entry, "Arch Linux (Alvarium splash)".\n'
+printf 'The next boot uses it once. If that boot hangs, power-cycle: the normal entry boots as before.\n'
+printf 'If it works: %s/scripts/install-plymouth-theme --make-default\n' "$root"
+# Stage 2 lives in the login theme, which is installed separately.
+for greeter in /usr/share/sddm/themes/alvarium /usr/local/share/alvarium-greeter; do
+    if [[ -d "$greeter" && ! -f "$greeter/modules/login/BootIntro.qml" ]]; then
+        printf '\nThe installed login theme in %s has no boot intro yet.\n' "$greeter"
+        printf 'Re-install it (scripts/install-sddm or scripts/install-greeter) for the second stage.\n'
+    fi
+done

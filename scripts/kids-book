@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+"""The book reader behind Kids Space: turns PDF, EPUB and comic files into
+page pictures and the words on them, reads aloud, and listens to a child
+reading. One JSON object per line each way, like scripts/kids-say.
+
+Asked on stdin:
+    {"cmd": "open", "path": FILE}            a book; replies "opened"
+    {"cmd": "page", "index": N}              a page's picture and words; replies "page"
+    {"cmd": "say", "id": N, "text": TEXT}    speak, cutting off anything before
+    {"cmd": "hush"}                          stop speaking
+    {"cmd": "listen", "words": [...], "from": N}   follow a child reading these words
+    {"cmd": "stop"}                          stop listening
+
+    kids-book --check    prints {"ocr": bool, "listen": bool} and exits
+
+Told on stdout:
+    {"event": "ready", "speech": ENGINE, "ocr": bool, "listen": bool}
+    {"event": "opened", "book": FILE, "pages": N}
+    {"event": "page", "book": FILE, "index": N, "image": PNG, "flow": bool, "words": [...]}
+        Each word is {"t": text, "s": sentence, "syl": [syllables]}, and on a
+        picture page also x, y, w, h as shares of the page.
+    {"event": "speaking", "id": N, "duration": seconds}, then {"event": "spoken", "id": N}
+    {"event": "level", "value": 0-1}        microphone loudness while listening
+    {"event": "read", "index": N}            a word read; "missed" for one skipped
+    {"event": "tried", "index": N}           something said that wasn't the word
+
+Words come from the PDF's text when it has some, otherwise from Tesseract
+reading the page picture, when installed. Listening needs Vosk and an English
+model; sudo scripts/install-kids-reading installs both, and Tesseract, for
+every account. Pages are kept in ~/.cache/alvarium-kids/books.
+"""
+import difflib
+import hashlib
+import html
+import html.parser
+import json
+import os
+import posixpath
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import wave
+import zipfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+from xml.etree import ElementTree
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+# ALVARIUM_KIDS_QUIET=1 goes through speaking in silence, for tests.
+QUIET = os.environ.get('ALVARIUM_KIDS_QUIET') == '1'
+READING_VENV = Path(os.environ.get('ALVARIUM_KIDS_READING_VENV', '/opt/alvarium-reading'))
+MODEL_FOLDERS = [Path('/usr/share/vosk-models'), HOME / '.local/share/vosk']
+# Bump when a page's words are worked out differently, so old caches are redone.
+WORDS_VERSION = 3
+IMAGE_TYPES = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp')
+# A page picture's longest side, in pixels.
+PAGE_SIZE = 1800
+
+
+# Words and syllables.
+
+APOSTROPHES = str.maketrans({'’': "'", '‘': "'", 'ʼ': "'"})
+ONES = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split()
+TENS = 'twenty thirty forty fifty sixty seventy eighty ninety'.split()
+
+
+def normalise(word):
+    """How a word is said, near enough to compare with what was heard:
+    lower case, no punctuation, numbers in words. "" for nothing sayable."""
+    word = word.translate(APOSTROPHES).lower()
+    word = re.sub(r"[^a-z0-9']+", '', word).strip("'")
+    if word.isdigit() and int(word) < 100:
+        number = int(word)
+        if number < 20:
+            return ONES[number]
+        return TENS[number // 10 - 2] + ('' if number % 10 == 0 else ' ' + ONES[number % 10])
+    return word
+
+
+VOWELS = 'aeiou'
+# Pairs of consonants that make one sound, or that a reader says together
+# at the start of a syllable.
+DIGRAPHS = {'ch', 'sh', 'th', 'ph', 'wh', 'gh', 'qu'}
+BLENDS = DIGRAPHS | {'bl', 'br', 'cl', 'cr', 'dr', 'fl', 'fr', 'gl', 'gr', 'pl', 'pr', 'sc', 'sk', 'sl', 'sm',
+                     'sn', 'sp', 'st', 'sw', 'tr', 'tw', 'wr', 'kn'}
+# Pairs that stay with the syllable before: chick-en, sing-er.
+CLOSERS = {'ck', 'ng', 'nk', 'x'}
+
+
+def nuclei(lower):
+    """Where each syllable's vowel sound starts and ends."""
+    found = []
+    index = 0
+    while index < len(lower):
+        letter = lower[index]
+        vowel = letter in VOWELS or (letter == 'y' and index > 0 and lower[index - 1] not in VOWELS)
+        if letter == 'u' and index > 0 and lower[index - 1] == 'q':
+            vowel = False
+        if vowel:
+            end = index + 1
+            while end < len(lower) and (lower[end] in VOWELS or lower[end] == 'y' and end + 1 < len(lower) and lower[end + 1] not in VOWELS) \
+                    and not (lower[end] == 'y' and end + 1 == len(lower) and end - index >= 1):
+                end += 1
+            found.append([index, end])
+            index = end
+        else:
+            index += 1
+    if len(found) < 2:
+        return found
+    # Silent endings: make, makes, jumped. But box-es, want-ed.
+    last_start, last_end = found[-1]
+    tail = lower[last_start:]
+    before = lower[:last_start]
+    if tail == 'e':
+        found.pop()
+    elif tail == 'es' and not re.search(r'(s|x|z|ch|sh|ce|ge)$', before):
+        found.pop()
+    elif tail == 'ed' and not before.endswith(('t', 'd')):
+        found.pop()
+    return found
+
+
+def split_cluster(cluster):
+    """How many of the consonants between two vowels go with the first."""
+    if len(cluster) <= 1:
+        return 1 if cluster in CLOSERS else 0
+    if cluster[:2] in CLOSERS:
+        return 2
+    if len(cluster) == 2:
+        return 0 if cluster in DIGRAPHS else 1
+    return len(cluster) - 2 if cluster[-2:] in BLENDS else 2
+
+
+# Endings said as a syllable of their own after a silent e: peace-ful.
+SUFFIXES = ('ful', 'ly', 'ment', 'ness', 'less')
+PUNCTUATION = '.,;:!?"\u201c\u201d()[]{}\u2014\u2013-\u2026*'
+
+
+def syllables(word):
+    """A word's spoken parts for sounding it out, keeping its letters:
+    "rabbit" -> ["rab", "bit"]. Words of up to three letters stay whole."""
+    core = word.strip(PUNCTUATION) or word
+    if '-' in core:
+        parts = core.split('-')
+        pieces = []
+        for number, part in enumerate(parts):
+            found = syllables(part) if part else []
+            if found and number < len(parts) - 1:
+                found[-1] += '-'
+            pieces.extend(found)
+        return pieces or [core]
+    letters = core.translate(APOSTROPHES).lower()
+    if len(letters) <= 3 or not re.fullmatch(r"[a-z']+", letters):
+        return [core]
+    # ta-ble, bub-bles: the consonant before -le starts the last syllable.
+    ending = re.search(r"[^aeiou']les?$", letters)
+    if ending and re.search(r'[aeiouy]', letters[:ending.start()]):
+        return syllables(core[:ending.start()]) + [core[ending.start():]]
+    for suffix in SUFFIXES:
+        stem = len(letters) - len(suffix)
+        if letters.endswith(suffix) and stem >= 4 and letters[stem - 1] == 'e' and letters[stem - 2] not in VOWELS:
+            return syllables(core[:stem]) + [core[stem:]]
+    marks = nuclei(letters)
+    cuts = [previous_end + split_cluster(letters[previous_end:next_start])
+            for (_, previous_end), (next_start, _) in zip(marks, marks[1:])]
+    pieces = []
+    start = 0
+    for cut in cuts:
+        if start < cut < len(core):
+            pieces.append(core[start:cut])
+            start = cut
+    pieces.append(core[start:])
+    return pieces
+
+
+# Full stops that don't end a sentence: Mrs. Large.
+TITLES = re.compile(r'^["“(]*(mr|mrs|ms|dr|st|mt|prof)\.$', re.I)
+
+
+def number_sentences(words):
+    """Numbers each word's sentence: a new one after . ! ? and at each new
+    block of text, so a heading isn't run into the line after it."""
+    sentence = 0
+    fresh = True
+    previous_block = None
+    for word in words:
+        block = word.pop('block', None)
+        if previous_block is not None and block != previous_block and not fresh:
+            sentence += 1
+            fresh = True
+        word['s'] = sentence
+        fresh = False
+        if re.search(r'[.!?…]["”’\')]*$', word['t']) and not TITLES.match(word['t']):
+            sentence += 1
+            fresh = True
+        previous_block = block
+    # Numbered from 0 with no gaps.
+    order = {}
+    for word in words:
+        word['s'] = order.setdefault(word['s'], len(order))
+    return words
+
+
+def finish(words):
+    for word in words:
+        word['syl'] = syllables(word['t'])
+    return number_sentences(words)
+
+
+# Where the words on a page are.
+
+def words_from_layout(text):
+    """Words and their boxes from pdftotext -bbox-layout's XHTML, as shares of the page."""
+    try:
+        document = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return []
+    def local(tag):
+        return tag.rsplit('}', 1)[-1]
+    words = []
+    for page in document.iter():
+        if local(page.tag) != 'page':
+            continue
+        width, height = float(page.get('width', 0)), float(page.get('height', 0))
+        if width <= 0 or height <= 0:
+            continue
+        block_number = 0
+        for block in page.iter():
+            if local(block.tag) != 'block':
+                continue
+            block_number += 1
+            for word in block.iter():
+                if local(word.tag) != 'word' or not (word.text or '').strip():
+                    continue
+                x0, y0, x1, y1 = (float(word.get(key, 0)) for key in ('xMin', 'yMin', 'xMax', 'yMax'))
+                words.append({'t': word.text.strip(), 'x': x0 / width, 'y': y0 / height,
+                              'w': (x1 - x0) / width, 'h': (y1 - y0) / height, 'block': block_number})
+    return words
+
+
+def words_from_tesseract(tsv, width, height):
+    """Words Tesseract is fairly sure of, from its TSV output. Pictures
+    give it plenty of noise: stray letters, and marks with no letters."""
+    words = []
+    lines = tsv.splitlines()
+    for line in lines[1:]:
+        parts = line.split('\t')
+        if len(parts) < 12 or parts[0] != '5':
+            continue
+        text = parts[11].strip()
+        try:
+            confidence = float(parts[10])
+            left, top, box_width, box_height = (int(value) for value in parts[6:10])
+        except ValueError:
+            continue
+        letters = re.sub(r'[^A-Za-z]', '', text)
+        if not letters or confidence < 55:
+            continue
+        if len(letters) == 1 and letters not in 'aAI' and confidence < 85:
+            continue
+        # Mostly symbols is a scribble in the picture, not a word.
+        if len(letters) < len(text) / 2:
+            continue
+        words.append({'t': text, 'x': left / width, 'y': top / height, 'w': box_width / width,
+                      'h': box_height / height, 'block': (parts[2], parts[3])})
+    # A lone word with nothing else in its block is usually picture noise too.
+    counts = {}
+    for word in words:
+        counts[word['block']] = counts.get(word['block'], 0) + 1
+    return [word for word in words if counts[word['block']] > 1 or len(word['t']) > 3]
+
+
+def image_size(path):
+    """A picture's width and height from its header (PNG, JPEG or GIF)."""
+    with open(path, 'rb') as handle:
+        head = handle.read(32)
+        if head.startswith(b'\x89PNG'):
+            return int.from_bytes(head[16:20], 'big'), int.from_bytes(head[20:24], 'big')
+        if head[:3] == b'GIF':
+            return int.from_bytes(head[6:8], 'little'), int.from_bytes(head[8:10], 'little')
+        if head[:2] == b'\xff\xd8':
+            handle.seek(2)
+            while True:
+                marker = handle.read(2)
+                if len(marker) < 2 or marker[0] != 0xff:
+                    return None
+                length = int.from_bytes(handle.read(2), 'big')
+                if 0xc0 <= marker[1] <= 0xcf and marker[1] not in (0xc4, 0xc8, 0xcc):
+                    data = handle.read(5)
+                    return int.from_bytes(data[3:5], 'big'), int.from_bytes(data[1:3], 'big')
+                handle.seek(length - 2, 1)
+    return None
+
+
+def ocr(image):
+    if not shutil.which('tesseract'):
+        return []
+    size = image_size(image)
+    if not size:
+        return []
+    try:
+        result = subprocess.run(['tesseract', str(image), '-', '-l', 'eng', '--psm', '3', 'tsv'],
+                                capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return words_from_tesseract(result.stdout, *size)
+
+
+# Books.
+
+def natural_key(name):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r'(\d+)', name)]
+
+
+class PdfBook:
+    def __init__(self, path):
+        self.path = path
+        info = subprocess.run(['pdfinfo', str(path)], capture_output=True, text=True, timeout=30).stdout
+        match = re.search(r'^Pages:\s+(\d+)', info, re.M)
+        self.pages = int(match.group(1)) if match else 0
+
+    def page(self, index, folder):
+        image = folder / f'page-{index}.jpg'
+        if not image.exists():
+            prefix = folder / f'.page-{index}'
+            subprocess.run(['pdftoppm', '-f', str(index + 1), '-l', str(index + 1), '-scale-to', str(PAGE_SIZE),
+                            '-jpeg', '-jpegopt', 'quality=88', '-singlefile', str(self.path), str(prefix)],
+                           capture_output=True, timeout=120, check=True)
+            prefix.with_suffix('.jpg').replace(image)
+        return {'image': str(image), 'flow': False}
+
+    def words(self, index, page):
+        layout = subprocess.run(['pdftotext', '-bbox-layout', '-f', str(index + 1), '-l', str(index + 1), str(self.path), '-'],
+                                capture_output=True, text=True, timeout=60).stdout
+        words = words_from_layout(layout)
+        # A scanned page has no text, or only a stray watermark.
+        if sum(len(word['t']) for word in words) < 6:
+            words = ocr(page['image'])
+        return words
+
+
+class ComicBook:
+    """CBZ and CBR files: an archive of page pictures, read with bsdtar."""
+    def __init__(self, path):
+        self.path = path
+        listing = subprocess.run(['bsdtar', '-tf', str(path)], capture_output=True, text=True, timeout=60).stdout
+        self.members = sorted((name for name in listing.splitlines() if name.lower().endswith(IMAGE_TYPES)
+                               and not posixpath.basename(name).startswith('.')), key=natural_key)
+        self.pages = len(self.members)
+
+    def page(self, index, folder):
+        member = self.members[index]
+        image = folder / ('page-' + str(index) + posixpath.splitext(member)[1].lower())
+        if not image.exists():
+            data = subprocess.run(['bsdtar', '-xOf', str(self.path), member], capture_output=True, timeout=60, check=True).stdout
+            partial = image.with_name('.' + image.name)
+            partial.write_bytes(data)
+            partial.replace(image)
+        return {'image': str(image), 'flow': False}
+
+    def words(self, index, page):
+        return ocr(page['image'])
+
+
+class EpubText(html.parser.HTMLParser):
+    """Paragraphs and pictures, in order, from one XHTML document of a book."""
+    BLOCKS = {'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'br', 'tr', 'section', 'figcaption'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.text = []
+        self.skip = 0
+
+    def flush(self):
+        paragraph = ' '.join(''.join(self.text).split())
+        if paragraph:
+            self.parts.append(('text', paragraph))
+        self.text = []
+
+    def handle_starttag(self, tag, attributes):
+        attributes = dict(attributes)
+        if tag in ('script', 'style', 'head', 'title'):
+            self.skip += 1
+        elif tag in self.BLOCKS:
+            self.flush()
+        elif tag in ('img', 'image'):
+            source = attributes.get('src') or attributes.get('xlink:href') or attributes.get('href')
+            if source:
+                self.flush()
+                self.parts.append(('image', source))
+
+    def handle_endtag(self, tag):
+        if tag in ('script', 'style', 'head', 'title'):
+            self.skip = max(0, self.skip - 1)
+        elif tag in self.BLOCKS:
+            self.flush()
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.text.append(data)
+
+    def close(self):
+        super().close()
+        self.flush()
+
+
+class EpubBook:
+    """An EPUB's spine as pages: a document's pictures and up to about
+    seventy words each, so a chapter book turns pages like a picture book.
+    A document that's only a picture is a picture page, read like a scan."""
+    PAGE_WORDS = 70
+
+    def __init__(self, path):
+        self.path = path
+        self.archive = zipfile.ZipFile(path)
+        container = ElementTree.fromstring(self.archive.read('META-INF/container.xml'))
+        rootfile = next(element.get('full-path') for element in container.iter() if element.tag.endswith('rootfile'))
+        package = ElementTree.fromstring(self.archive.read(rootfile))
+        base = posixpath.dirname(rootfile)
+        manifest = {item.get('id'): item for item in package.iter() if item.tag.endswith('}item') or item.tag == 'item'}
+        spine = [item.get('idref') for item in package.iter() if item.tag.endswith('itemref') or item.tag == 'itemref']
+        self.page_list = []
+        for idref in spine:
+            item = manifest.get(idref)
+            if item is None:
+                continue
+            href = posixpath.normpath(posixpath.join(base, html.unescape(item.get('href', ''))))
+            try:
+                parser = EpubText()
+                parser.feed(self.archive.read(href).decode('utf-8', 'replace'))
+                parser.close()
+            except KeyError:
+                continue
+            here = posixpath.dirname(href)
+            images = [posixpath.normpath(posixpath.join(here, source.split('#')[0])) for kind, source in parser.parts if kind == 'image']
+            paragraphs = [text for kind, text in parser.parts if kind == 'text']
+            self.page_list.extend(self.paginate(images, paragraphs))
+        self.pages = len(self.page_list)
+
+    def paginate(self, images, paragraphs):
+        if not paragraphs:
+            return [{'image': image, 'paragraphs': [], 'picture': True} for image in images[:1]]
+        pages = []
+        current, count = [], 0
+        for paragraph in paragraphs:
+            # Long paragraphs are split between sentences.
+            for piece in re.split(r'(?<=[.!?”"])\s+(?=[A-Z“"])', paragraph):
+                length = len(piece.split())
+                if current and count + length > self.PAGE_WORDS:
+                    pages.append(current)
+                    current, count = [], 0
+                current.append(piece)
+                count += length
+        if current:
+            pages.append(current)
+        result = [{'image': '', 'paragraphs': page, 'picture': False} for page in pages]
+        if images:
+            result[0]['image'] = images[0]
+        return result
+
+    def page(self, index, folder):
+        entry = self.page_list[index]
+        image = ''
+        if entry['image']:
+            extension = posixpath.splitext(entry['image'])[1].lower() or '.img'
+            target = folder / f'page-{index}{extension}'
+            if not target.exists():
+                try:
+                    partial = target.with_name('.' + target.name)
+                    partial.write_bytes(self.archive.read(entry['image']))
+                    partial.replace(target)
+                except KeyError:
+                    target = None
+            image = str(target) if target else ''
+        return {'image': image, 'flow': not entry['picture']}
+
+    def words(self, index, page):
+        entry = self.page_list[index]
+        if entry['picture']:
+            return ocr(page['image']) if page['image'] else []
+        words = []
+        for number, paragraph in enumerate(entry['paragraphs']):
+            words.extend({'t': text, 'block': number} for text in paragraph.split())
+        return words
+
+
+def open_book(path):
+    suffix = path.suffix.lower()
+    if suffix == '.pdf':
+        return PdfBook(path)
+    if suffix == '.epub':
+        return EpubBook(path)
+    return ComicBook(path)
+
+
+def cache_root():
+    configured = os.environ.get('ALVARIUM_KIDS_BOOK_CACHE')
+    return Path(configured) if configured else Path(os.environ.get('XDG_CACHE_HOME') or HOME / '.cache') / 'alvarium-kids/books'
+
+
+def book_folder(path):
+    stat = path.stat()
+    key = hashlib.sha1(f'{path}\n{stat.st_mtime_ns}\n{stat.st_size}'.encode()).hexdigest()[:20]
+    folder = cache_root() / key
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+# Following a child reading.
+
+class Follower:
+    """Follows a child through the page's words as speech recognition hears
+    them. Each new utterance is matched from where the last one finished, a
+    word at a time, allowing a skipped word or two; a near miss still counts,
+    since young readers stretch and blur sounds. Words the model doesn't
+    know (names, mostly) come through as [unk] and count when it's their
+    turn. Partial results move the highlight as the child reads; they're
+    never taken back if the recogniser changes its mind."""
+    SKIP = 2
+
+    def __init__(self, words, start=0, known=lambda word: True):
+        self.expected = [normalise(word) for word in words]
+        self.known = known
+        self.cursor = start
+        self.base = start
+        self.tried = set()
+
+    def similar(self, heard, wanted):
+        if heard == wanted:
+            return True
+        if len(wanted) <= 2:
+            return False
+        return difflib.SequenceMatcher(None, heard, wanted).ratio() >= 0.75
+
+    def unsayable(self):
+        events = []
+        while self.cursor < len(self.expected) and not self.expected[self.cursor]:
+            events.append({'event': 'read', 'index': self.cursor})
+            self.cursor += 1
+        return events
+
+    def hear(self, heard, final):
+        events = self.unsayable()
+        if self.base < self.cursor and all(not word for word in self.expected[self.base:self.cursor]):
+            self.base = self.cursor
+        position = self.base
+        for word in heard:
+            while position < len(self.expected) and not self.expected[position]:
+                position += 1
+            if position >= len(self.expected):
+                break
+            if word == '[unk]':
+                if not self.known(self.expected[position]):
+                    position = self.advance(position, position, events)
+                elif final and position >= self.cursor and position not in self.tried:
+                    self.tried.add(position)
+                    events.append({'event': 'tried', 'index': position})
+                continue
+            for ahead in range(position, min(position + self.SKIP + 1, len(self.expected))):
+                if self.expected[ahead] and self.similar(word, self.expected[ahead]):
+                    position = self.advance(position, ahead, events)
+                    break
+        if final:
+            self.base = self.cursor
+        return events + self.unsayable()
+
+    def advance(self, position, matched, events):
+        if matched >= self.cursor:
+            for skipped in range(self.cursor, matched):
+                events.append({'event': 'missed' if self.expected[skipped] else 'read', 'index': skipped})
+            events.append({'event': 'read', 'index': matched})
+            self.cursor = matched + 1
+        return matched + 1
+
+
+def find_model():
+    configured = os.environ.get('ALVARIUM_KIDS_VOSK_MODEL')
+    if configured:
+        return Path(configured) if Path(configured).is_dir() else None
+    for folder in MODEL_FOLDERS:
+        if folder.is_dir():
+            for model in sorted(folder.iterdir()):
+                if (model / 'am').is_dir() or (model / 'conf').is_dir():
+                    return model
+    return None
+
+
+def vosk_available():
+    try:
+        import vosk  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+SYMBOL_TABLE_MAGIC = (2125658996).to_bytes(4, 'little')
+
+
+def fst_symbols(data):
+    """The words in an OpenFst binary's symbol table: a magic number, the
+    table's name, two counts, then each symbol and its number."""
+    at = data.find(SYMBOL_TABLE_MAGIC)
+    if at < 0:
+        return None
+    try:
+        at += 4
+        at += 4 + int.from_bytes(data[at:at + 4], 'little')
+        size = int.from_bytes(data[at + 8:at + 16], 'little')
+        at += 16
+        symbols = set()
+        for _ in range(size):
+            length = int.from_bytes(data[at:at + 4], 'little')
+            symbols.add(data[at + 4:at + 4 + length].decode('utf-8', 'replace'))
+            at += 4 + length + 8
+        return symbols
+    except (IndexError, ValueError):
+        return None
+
+
+def model_words(model):
+    """The words the model can recognise: its words.txt, or the symbol
+    table inside the grammar graph that small models carry instead."""
+    for name in ('graph/words.txt', 'words.txt'):
+        path = model / name
+        if path.is_file():
+            with open(path, encoding='utf-8', errors='replace') as handle:
+                return {line.split(' ', 1)[0] for line in handle}
+    graph = model / 'graph/Gr.fst'
+    return fst_symbols(graph.read_bytes()) if graph.is_file() else None
+
+
+# The helper.
+
+class Helper:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.book = None
+        self.book_path = ''
+        self.folder = None
+        self.pages = queue.Queue()
+        self.speech = queue.Queue()
+        self.speaking_until = 0.0
+        self.playing = None
+        self.listener = None
+        self.listen_stop = None
+        self.model = None
+        self.vocabulary = None
+        self.model_path = find_model()
+        self.can_listen = bool(self.model_path and vosk_available() and shutil.which('pw-record'))
+        threading.Thread(target=self.page_worker, daemon=True).start()
+        threading.Thread(target=self.speech_worker, daemon=True).start()
+
+    def send(self, message):
+        with self.lock:
+            sys.stdout.write(json.dumps(message) + '\n')
+            sys.stdout.flush()
+
+    # Pages.
+    def open(self, path):
+        path = Path(path)
+        try:
+            book = open_book(path)
+            folder = book_folder(path)
+        except Exception as error:  # A broken file shouldn't stop the reader.
+            print(f'kids-book: could not open {path}: {error}', file=sys.stderr, flush=True)
+            self.book, self.book_path = None, str(path)
+            self.send({'event': 'opened', 'book': str(path), 'pages': 0})
+            return
+        self.book, self.book_path, self.folder = book, str(path), folder
+        self.send({'event': 'opened', 'book': str(path), 'pages': book.pages})
+
+    def page_worker(self):
+        while True:
+            book, path, folder, index = self.pages.get()
+            if book is not self.book:
+                continue
+            try:
+                self.send(self.page(book, path, folder, index))
+            except Exception as error:
+                print(f'kids-book: page {index + 1} of {path}: {error}', file=sys.stderr, flush=True)
+                self.send({'event': 'page', 'book': path, 'index': index, 'image': '', 'flow': False, 'words': []})
+
+    def page(self, book, path, folder, index):
+        page = book.page(index, folder)
+        cached = folder / f'words-{index}.json'
+        words = None
+        if cached.exists():
+            try:
+                saved = json.loads(cached.read_text())
+                # Found no words before Tesseract was installed: try again now it is.
+                stale = not saved['words'] and not saved.get('ocr') and shutil.which('tesseract')
+                if saved.get('version') == WORDS_VERSION and not stale:
+                    words = saved['words']
+            except (OSError, ValueError, KeyError):
+                pass
+        if words is None:
+            words = finish(book.words(index, page))
+            if not page['flow']:
+                for word in words:
+                    for key in ('x', 'y', 'w', 'h'):
+                        word[key] = round(word[key], 5)
+            cached.write_text(json.dumps({'version': WORDS_VERSION, 'ocr': bool(shutil.which('tesseract')), 'words': words}))
+        return {'event': 'page', 'book': path, 'index': index, 'image': page['image'], 'flow': page['flow'], 'words': words}
+
+    # Speech, through kids-say's engines and cache.
+    def speech_worker(self):
+        try:
+            loader = SourceFileLoader('kids_say', str(HERE / 'kids-say'))
+            say = module_from_spec(spec_from_loader('kids_say', loader))
+            loader.exec_module(say)
+            folder = say.cache_folder()
+            engine, synthesise = say.find_engine(folder)
+            play = say.player()
+        except Exception as error:
+            print(f'kids-book: no speech: {error}', file=sys.stderr, flush=True)
+            say, engine, synthesise, play, folder = None, '', None, None, None
+        self.send({'event': 'ready', 'speech': engine or ('quiet' if QUIET else ''), 'ocr': bool(shutil.which('tesseract')), 'listen': self.can_listen})
+        while True:
+            item = self.speech.get()
+            while item is not None and not self.speech.empty():
+                item = self.speech.get()
+            self.cut_off()
+            if item is None:
+                continue
+            number, text = item
+            if QUIET:
+                self.pretend(number, text)
+                continue
+            output = say.make(engine, synthesise, text, folder) if synthesise and play and text else None
+            if not output or not self.speech.empty():
+                self.send({'event': 'spoken', 'id': number, 'silent': True})
+                continue
+            try:
+                with wave.open(str(output)) as audio:
+                    duration = audio.getnframes() / float(audio.getframerate())
+            except (wave.Error, EOFError, OSError):
+                duration = max(0.6, len(text) * 0.07)
+            self.speaking_until = time.monotonic() + duration + 0.4
+            self.playing = subprocess.Popen(play + [str(output)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.send({'event': 'speaking', 'id': number, 'duration': round(duration, 3)})
+            playing = self.playing
+            playing.wait()
+            if self.playing is playing:
+                self.playing = None
+                self.speaking_until = time.monotonic() + 0.3
+                self.send({'event': 'spoken', 'id': number})
+
+    def pretend(self, number, text):
+        """Goes through speaking without a sound, for tests: as long as a
+        voice would take, unless something newer comes."""
+        duration = max(0.6, len(text) * 0.06)
+        self.send({'event': 'speaking', 'id': number, 'duration': duration})
+        until = time.monotonic() + duration
+        while time.monotonic() < until:
+            if not self.speech.empty():
+                return
+            time.sleep(0.05)
+        self.send({'event': 'spoken', 'id': number})
+
+    def cut_off(self):
+        playing, self.playing = self.playing, None
+        if playing and playing.poll() is None:
+            playing.terminate()
+        self.speaking_until = time.monotonic() + 0.3
+
+    # Listening.
+    def listen(self, words, start):
+        self.stop()
+        if not self.can_listen:
+            return
+        follower = Follower(words, start, self.known)
+        stop = threading.Event()
+        self.listen_stop = stop
+        self.listener = threading.Thread(target=self.listen_worker, args=(follower, words, stop), daemon=True)
+        self.listener.start()
+
+    def known(self, word):
+        return self.vocabulary is None or all(part in self.vocabulary for part in word.split())
+
+    def listen_worker(self, follower, words, stop):
+        import vosk
+        vosk.SetLogLevel(-1)
+        if self.model is None:
+            self.model = vosk.Model(str(self.model_path))
+            self.vocabulary = model_words(self.model_path)
+        # Only the page's words (and a catch-all for anything else) can be
+        # heard, which keeps a child's voice from turning into other words.
+        choices = sorted({part for word in follower.expected for part in word.split() if self.known(part)})
+        recogniser = vosk.KaldiRecognizer(self.model, 16000, json.dumps(choices + ['[unk]']))
+        for event in follower.unsayable():
+            self.send(event)
+        try:
+            recorder = subprocess.Popen(['pw-record', '--rate', '16000', '--channels', '1', '--format', 's16', '--raw', '-'],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            print(f'kids-book: no microphone: {error}', file=sys.stderr, flush=True)
+            return
+        was_speaking = False
+        try:
+            while not stop.is_set():
+                chunk = recorder.stdout.read(3200)
+                if not chunk:
+                    break
+                if stop.is_set():
+                    break
+                samples = memoryview(chunk).cast('h') if len(chunk) % 2 == 0 else memoryview(chunk[:-1]).cast('h')
+                peak = max((abs(sample) for sample in samples[::8]), default=0)
+                self.send({'event': 'level', 'value': round(min(1.0, peak / 12000), 2)})
+                # Don't listen to the reader's own voice.
+                if time.monotonic() < self.speaking_until:
+                    was_speaking = True
+                    continue
+                if was_speaking:
+                    recogniser.Reset()
+                    follower.base = follower.cursor
+                    was_speaking = False
+                if recogniser.AcceptWaveform(bytes(chunk)):
+                    heard, final = json.loads(recogniser.Result()).get('text', ''), True
+                else:
+                    heard, final = json.loads(recogniser.PartialResult()).get('partial', ''), False
+                for event in follower.hear(heard.split(), final):
+                    if not stop.is_set():
+                        self.send(event)
+        finally:
+            recorder.terminate()
+            recorder.wait()
+
+    def stop(self):
+        if self.listen_stop:
+            self.listen_stop.set()
+        self.listen_stop = None
+        self.listener = None
+
+    def handle(self, message):
+        command = message.get('cmd')
+        if command == 'open':
+            self.open(message.get('path', ''))
+        elif command == 'page' and self.book is not None:
+            index = int(message.get('index', -1))
+            if 0 <= index < self.book.pages:
+                self.pages.put((self.book, self.book_path, self.folder, index))
+        elif command == 'say':
+            self.speech.put((message.get('id', 0), ' '.join(str(message.get('text', '')).split())))
+        elif command == 'hush':
+            self.speech.put(None)
+        elif command == 'listen':
+            self.listen(list(message.get('words', [])), int(message.get('from', 0)))
+        elif command == 'stop':
+            self.stop()
+
+
+def reexec_for_vosk():
+    """Vosk lives in its own environment (scripts/install-kids-reading);
+    move into it when this Python doesn't have it."""
+    python = READING_VENV / 'bin/python3'
+    if not vosk_available() and python.is_file() and os.environ.get('ALVARIUM_KIDS_BOOK_REEXEC') != '1':
+        os.environ['ALVARIUM_KIDS_BOOK_REEXEC'] = '1'
+        os.execv(str(python), [str(python), str(Path(__file__).resolve())] + sys.argv[1:])
+
+
+def main(argv):
+    reexec_for_vosk()
+    if '--check' in argv:
+        model = find_model()
+        print(json.dumps({'ocr': bool(shutil.which('tesseract')),
+                          'listen': bool(model and vosk_available() and shutil.which('pw-record'))}), flush=True)
+        return 0
+    helper = Helper()
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        helper.handle(message)
+    helper.stop()
+    helper.cut_off()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

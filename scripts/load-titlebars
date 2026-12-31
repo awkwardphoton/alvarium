@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Use the custom build when compatible; fall back to the managed plugin after updates.
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+custom_plugin="$config_dir/hypr/hyprbars/hyprbars.so"
+managed_plugin="/var/cache/hyprpm/$(id -un)/hyprland-plugins/hyprbars.so"
+hyprctl plugin unload "$managed_plugin" >/dev/null 2>&1 || true
+hyprctl plugin unload "$custom_plugin" >/dev/null 2>&1 || true
+result="$(hyprctl plugin load "$custom_plugin" 2>&1)" || true
+if [[ "$result" != "ok" ]]; then
+    printf '%s\n' "$result" >&2
+    if command -v hyprpm >/dev/null 2>&1; then hyprpm reload; fi
+fi
+hyprctl reload

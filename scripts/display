@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Display settings for Alvarium: list monitors, apply a mode/scale/rotation live,
+and keep the chosen settings across Hyprland restarts.
+
+  display list                      JSON describing every connected monitor
+  display apply '<json>'            apply {name, mode, scale, transform} now
+  display save '<json>'             remember {name, mode, scale, transform} for that monitor
+  display forget <name>             drop the remembered settings for a monitor
+
+Saved settings live in ~/.local/state/alvarium/monitors.json and are written as
+Hyprland monitor rules to ~/.config/hypr/alvarium-monitors.lua, which the
+Hyprland config loads after its own monitor rules so these win. Rules match
+the monitor's description, so a TV and a desk monitor that use the same port
+each keep their own settings.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser('~')
+STATE = os.environ.get('ALVARIUM_DISPLAY_STATE', os.path.join(HOME, '.local/state/alvarium/monitors.json'))
+RULES = os.environ.get('ALVARIUM_DISPLAY_RULES', os.path.join(HOME, '.config/hypr/alvarium-monitors.lua'))
+HYPR_CONFIG = os.environ.get('ALVARIUM_DISPLAY_HYPR_CONFIG', os.path.join(HOME, '.config/hypr/hyprland.lua'))
+INCLUDE_MARK = '-- Alvarium display settings'
+INCLUDE = (INCLUDE_MARK + ' (Settings > Display). Keep after the monitor rules above.\n'
+           'do local f = os.getenv("HOME") .. "/.config/hypr/alvarium-monitors.lua"; '
+           'if io.open(f) then dofile(f) end end\n')
+MODE = re.compile(r'^(\d+)x(\d+)@(\d+(?:\.\d+)?)Hz$')
+SCALES = (1, 1.25, 1.5, 1.6, 2, 2.5, 3, 4)
+
+
+def hyprctl(*args, timeout=5):
+    return subprocess.run(['hyprctl', *args], capture_output=True, text=True, timeout=timeout)
+
+
+def lua_string(text):
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ') + '"'
+
+
+def valid_scales(width, height):
+    """Scales Hyprland accepts without adjusting: whole logical pixels."""
+    return [s for s in SCALES if abs(width / s - round(width / s)) < 1e-6 and abs(height / s - round(height / s)) < 1e-6]
+
+
+def recommended_scale(width, height, physical_width):
+    choices = valid_scales(width, height) or [1]
+    if physical_width >= 800:
+        # A TV, read from the sofa: make it look like 1080p, whatever its resolution.
+        target = width / 1920
+    elif physical_width > 0:
+        target = (width / (physical_width / 25.4)) / 110
+    else:
+        target = 1
+    target = max(1, target)
+    return min(choices, key=lambda s: (abs(s - target), s))
+
+
+def parse_modes(names):
+    """Modes, largest first. The monitor's preferred mode (Hyprland lists it first) is marked."""
+    modes, seen = [], set()
+    for name in names:
+        match = MODE.match(name)
+        if not match:
+            continue
+        width, height, refresh = int(match[1]), int(match[2]), float(match[3])
+        key = (width, height, round(refresh, 2))
+        if key in seen:
+            continue
+        seen.add(key)
+        modes.append({'width': width, 'height': height, 'refresh': round(refresh, 2), 'mode': f'{width}x{height}@{refresh:.2f}',
+                      'preferred': not modes})
+    modes.sort(key=lambda m: (-m['width'] * m['height'], -m['width'], -m['refresh']))
+    return modes
+
+
+def load_state():
+    try:
+        with open(STATE) as handle:
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + '.tmp'
+    with open(tmp, 'w') as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+    os.replace(tmp, STATE)
+    lines = ['-- Written by Alvarium Settings > Display (scripts/display). Edits here are overwritten.', '']
+    for key in sorted(state):
+        rule = state[key]
+        lines.append('hl.monitor({')
+        lines.append(f'    output    = {lua_string(key)},')
+        lines.append(f'    mode      = {lua_string(rule["mode"])},')
+        lines.append('    position  = "auto",')
+        lines.append(f'    scale     = {rule["scale"]:g},')
+        lines.append(f'    transform = {int(rule.get("transform", 0))},')
+        lines.append('})')
+    os.makedirs(os.path.dirname(RULES), exist_ok=True)
+    with open(RULES + '.tmp', 'w') as handle:
+        handle.write('\n'.join(lines) + '\n')
+    os.replace(RULES + '.tmp', RULES)
+    ensure_included()
+
+
+def ensure_included():
+    """Load the rules from the user's Hyprland config, once."""
+    try:
+        with open(HYPR_CONFIG) as handle:
+            text = handle.read()
+    except OSError:
+        return
+    if INCLUDE_MARK in text or 'alvarium-monitors.lua' in text:
+        return
+    with open(HYPR_CONFIG, 'a') as handle:
+        handle.write(('' if text.endswith('\n') else '\n') + '\n' + INCLUDE)
+
+
+def monitors():
+    result = hyprctl('monitors', 'all', '-j')
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or 'hyprctl monitors failed')
+    return json.loads(result.stdout)
+
+
+def rule_key(monitor):
+    description = (monitor.get('description') or '').strip()
+    return 'desc:' + description if description else monitor['name']
+
+
+def describe(monitor, state):
+    modes = parse_modes(monitor.get('availableModes', []))
+    width, height = monitor.get('width', 0), monitor.get('height', 0)
+    native = next((m for m in modes if m['preferred']), {'width': width, 'height': height})
+    physical_width = monitor.get('physicalWidth', 0) or 0
+    make = (monitor.get('make') or '').strip()
+    model = (monitor.get('model') or '').strip().replace('_', ' ')
+    title = model or monitor['name']
+    if make and model and not model.lower().startswith(make.split()[0].lower()):
+        title = f'{make.split()[0]} {model}'
+    return {
+        'name': monitor['name'],
+        'title': title,
+        'description': monitor.get('description', ''),
+        'key': rule_key(monitor),
+        'width': width,
+        'height': height,
+        'refresh': round(monitor.get('refreshRate', 0), 2),
+        'mode': f'{width}x{height}@{monitor.get("refreshRate", 0):.2f}',
+        'scale': round(monitor.get('scale', 1), 4),
+        'transform': monitor.get('transform', 0),
+        'disabled': monitor.get('disabled', False),
+        'focused': monitor.get('focused', False),
+        'physicalWidth': physical_width,
+        'physicalHeight': monitor.get('physicalHeight', 0) or 0,
+        'diagonalInches': round(((physical_width ** 2 + (monitor.get('physicalHeight', 0) or 0) ** 2) ** 0.5) / 25.4) if physical_width else 0,
+        'tv': physical_width >= 800,
+        'nativeWidth': native['width'],
+        'nativeHeight': native['height'],
+        'recommendedScale': recommended_scale(native['width'], native['height'], physical_width),
+        'modes': modes,
+        'saved': rule_key(monitor) in state,
+    }
+
+
+def find(name):
+    for monitor in monitors():
+        if monitor['name'] == name:
+            return monitor
+    raise RuntimeError(f'No monitor called {name}')
+
+
+def apply(request):
+    name = str(request['name'])
+    mode = str(request['mode'])
+    if not re.match(r'^\d+x\d+@\d+(\.\d+)?$', mode):
+        raise ValueError(f'Bad mode {mode}')
+    scale = float(request.get('scale', 1))
+    if not 0.5 <= scale <= 4:
+        raise ValueError(f'Bad scale {scale}')
+    transform = int(request.get('transform', 0))
+    if transform not in range(8):
+        raise ValueError(f'Bad transform {transform}')
+    find(name)
+    code = (f'hl.monitor({{output={lua_string(name)}, mode={lua_string(mode)}, '
+            f'position="auto", scale={scale:g}, transform={transform}}})')
+    result = hyprctl('eval', code)
+    if result.returncode != 0 or result.stdout.strip() not in ('', 'ok'):
+        raise RuntimeError(result.stdout.strip() or result.stderr.strip() or 'Hyprland refused the change')
+    # The mode set takes a moment; report what the monitor really ended up at.
+    time.sleep(0.6)
+    return describe(find(name), load_state())
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else 'list'
+    if action == 'list':
+        state = load_state()
+        return {'monitors': [describe(m, state) for m in monitors()]}
+    if action == 'apply':
+        return {'monitor': apply(json.loads(sys.argv[2]))}
+    if action == 'save':
+        # Remembers settings already applied (and confirmed) with apply.
+        request = json.loads(sys.argv[2])
+        monitor = describe(find(str(request['name'])), {})
+        state = load_state()
+        state[monitor['key']] = {'mode': str(request['mode']), 'scale': float(request.get('scale', 1)),
+                                 'transform': int(request.get('transform', 0))}
+        write_state(state)
+        monitor['saved'] = True
+        return {'monitor': monitor}
+    if action == 'forget':
+        monitor = find(sys.argv[2])
+        state = load_state()
+        state.pop(rule_key(monitor), None)
+        write_state(state)
+        return {'monitor': describe(monitor, state)}
+    raise ValueError(f'Unknown action {action}')
+
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(main()))
+    except Exception as error:  # Reported to Settings, which shows it.
+        print(json.dumps({'error': str(error)}))
+        sys.exit(1)

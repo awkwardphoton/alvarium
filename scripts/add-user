@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Adds a user account, asking for the details in a terminal. Creating an
+# account needs an administrator, so it runs useradd and passwd through sudo.
+set -euo pipefail
+valid() {
+    [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { printf '%s\n' "Use lowercase letters, digits, - and _, starting with a letter; at most 32." >&2; return 1; }
+    ! getent passwd -- "$1" >/dev/null || { printf '%s\n' "$1 is already taken." >&2; return 1; }
+}
+case "${1:-}" in
+    --check) valid "${2:-}"; exit ;;
+    -h|--help) printf '%s\n' 'Usage: add-user [--check USERNAME]' 'Asks for a name and username, then creates the account with sudo.'; exit 0 ;;
+    "") ;;
+    *) printf '%s\n' 'Usage: add-user [--check USERNAME]' >&2; exit 2 ;;
+esac
+printf '%s\n\n' "Add a user to this computer"
+read -rp "Full name: " full_name
+while true; do
+    read -rp "Username: " name
+    valid "$name" && break
+done
+if sudo useradd --create-home --comment "$full_name" -- "$name" && sudo passwd -- "$name"; then
+    printf '\n%s\n' "$name can now sign in from the login screen."
+else
+    printf '\n%s\n' "The account wasn't created."
+fi
+read -rp "Press Enter to close." _

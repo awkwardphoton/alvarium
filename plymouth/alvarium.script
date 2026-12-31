@@ -1,0 +1,128 @@
+# Alvarium boot splash, stage 1 of the Alvarium boot.
+# scripts/export-plymouth-theme renders the frames and fills in the values below.
+#
+# The loading-indicator morph loops until the hand-off service sends the
+# "alvarium-handoff" status. The current cycle then finishes, the shape rounds into
+# a dot, which the greeter's boot intro (modules/login/BootIntro.qml) starts from.
+
+Window.SetBackgroundTopColor(@BACKGROUND@);
+Window.SetBackgroundBottomColor(@BACKGROUND@);
+
+enter_frames = @ENTER_FRAMES@;
+cycle_frames = @CYCLE_FRAMES@;
+shape_count = @SHAPE_COUNT@;
+collapse_frames = @COLLAPSE_FRAMES@;
+# One full turn every this many refreshes (50 per second); 0 keeps the shape still.
+rotation_ticks = @ROTATION_MS@ / 20;
+# Spring progress through each morph cycle, also driving the quarter turn per cycle.
+@MORPH@
+
+screen_height = Window.GetHeight();
+side = Math.Int(screen_height * @CANVAS_HEIGHT@);
+centre_x = Window.GetX() + Window.GetWidth() / 2;
+centre_y = Window.GetY() + screen_height / 2;
+font = "Sans " + Math.Int(Math.Max(11, screen_height / 64));
+
+shape = Sprite();
+shape.SetZ(10);
+prompt = Sprite();
+prompt.SetZ(20);
+bullets_sprite = Sprite();
+bullets_sprite.SetZ(20);
+message = Sprite();
+message.SetZ(20);
+
+tick = 0;
+step = 0;
+phase = "loop";
+if (enter_frames > 0) phase = "enter";
+handoff = 0;
+collapse_shape = 0;
+collapse_turns = 0;
+
+# Frames are decoded and scaled for this screen on first use.
+fun frame(name) {
+    if (!global.cache[name])
+        global.cache[name] = Image(name + ".png").Scale(global.side, global.side);
+    return global.cache[name];
+}
+
+fun place(sprite, image, y) {
+    sprite.SetImage(image);
+    sprite.SetX(global.centre_x - image.GetWidth() / 2);
+    sprite.SetY(y - image.GetHeight() / 2);
+}
+
+fun refresh_callback() {
+    global.tick++;
+    turn = 0;
+    if (global.phase == "enter") {
+        name = "enter-" + global.step;
+        global.step++;
+        if (global.step >= global.enter_frames) {
+            global.phase = "loop";
+            global.step = 0;
+        }
+    } else if (global.phase == "loop") {
+        f = global.step % global.cycle_frames;
+        cycle = Math.Int(global.step / global.cycle_frames);
+        name = "loop-" + ((cycle % global.shape_count) * global.cycle_frames + f);
+        turn = (cycle + global.morph[f]) * Math.Pi / 2;
+        global.step++;
+        # Hand off only from rest, at the end of a cycle.
+        if (global.handoff && global.collapse_frames > 0 && f == global.cycle_frames - 1) {
+            global.phase = "collapse";
+            global.collapse_shape = cycle % global.shape_count;
+            global.collapse_turns = cycle + 1;
+            global.step = 0;
+        }
+    } else {
+        name = "collapse-" + global.collapse_shape + "-" + Math.Min(global.step, global.collapse_frames - 1);
+        turn = global.collapse_turns * Math.Pi / 2;
+        if (global.step < global.collapse_frames) global.step++;
+    }
+    spin = 0;
+    if (global.rotation_ticks > 0) spin = global.tick / global.rotation_ticks * 2 * Math.Pi;
+    place(global.shape, frame(name).Rotate(spin + turn), global.centre_y);
+}
+Plymouth.SetRefreshFunction(refresh_callback);
+
+fun update_status_callback(status) {
+    if (status == "alvarium-handoff") global.handoff = 1;
+}
+Plymouth.SetUpdateStatusFunction(update_status_callback);
+
+# Disk unlock and other prompts appear under the shape.
+fun display_password_callback(text, bullets) {
+    place(global.prompt, Image.Text(text, @ON_SURFACE_VARIANT@, 1, global.font), global.centre_y + global.side * 0.85);
+    dots = "";
+    i = 0;
+    while (i < bullets) {
+        dots = dots + "•";
+        i++;
+    }
+    if (dots == "") dots = " ";
+    place(global.bullets_sprite, Image.Text(dots, @ON_SURFACE@, 1, global.font), global.centre_y + global.side * 1.1);
+    global.prompt.SetOpacity(1);
+    global.bullets_sprite.SetOpacity(1);
+}
+Plymouth.SetDisplayPasswordFunction(display_password_callback);
+
+fun display_question_callback(text, entry) {
+    place(global.prompt, Image.Text(text, @ON_SURFACE_VARIANT@, 1, global.font), global.centre_y + global.side * 0.85);
+    place(global.bullets_sprite, Image.Text(entry + " ", @ON_SURFACE@, 1, global.font), global.centre_y + global.side * 1.1);
+    global.prompt.SetOpacity(1);
+    global.bullets_sprite.SetOpacity(1);
+}
+Plymouth.SetDisplayQuestionFunction(display_question_callback);
+
+fun display_normal_callback() {
+    global.prompt.SetOpacity(0);
+    global.bullets_sprite.SetOpacity(0);
+}
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+
+fun message_callback(text) {
+    place(global.message, Image.Text(text, @ON_SURFACE_VARIANT@, 1, global.font), global.centre_y + global.screen_height * 0.4);
+}
+Plymouth.SetMessageFunction(message_callback);

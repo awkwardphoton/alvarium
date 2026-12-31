@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Incremental, read-only music indexing with a persistent metadata/artwork cache."""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import stat as stat_types
+import subprocess
+import tempfile
+import time
+from urllib.parse import unquote,urlparse
+
+EXTENSIONS={'.mp3','.flac','.ogg','.opus','.m4a','.aac','.wav','.aiff','.aif','.wma','.ape'}
+COVERS=('cover.jpg','folder.jpg','cover.png','folder.png','front.jpg','0.jpg')
+VERSION=1
+
+
+def cache_directory():
+    return Path(os.environ.get('ALVARIUM_MUSIC_CACHE') or Path(os.environ.get('XDG_CACHE_HOME',Path.home()/'.cache'))/'alvarium/music-library')
+
+
+def read_track(path,stamp,cover,cache):
+    probe=subprocess.run(['ffprobe','-v','error','-show_entries','format=duration:format_tags:stream=index,codec_type:stream_tags:stream_disposition=attached_pic','-of','json',str(path)],capture_output=True,text=True,timeout=15,check=True)
+    data=json.loads(probe.stdout);streams=data.get('streams',[])
+    if not any(stream.get('codec_type')=='audio' for stream in streams):return None
+    info=data.get('format',{});tags={key.lower():value for key,value in info.get('tags',{}).items()}
+    for stream in streams:
+        if stream.get('codec_type')=='audio':
+            for key,value in stream.get('tags',{}).items():tags.setdefault(key.lower(),value)
+    art=''
+    if any(stream.get('disposition',{}).get('attached_pic') for stream in streams):
+        key=hashlib.sha256(f'hero-1024:{path}:{stamp}'.encode()).hexdigest();image=cache/'art'/(key+'.jpg')
+        if not image.is_file():
+            legacy=Path(tempfile.gettempdir())/('alvarium-music-art-'+str(os.getuid()))/(hashlib.sha256(f'hero-1024:{path}:{stamp[0]}'.encode()).hexdigest()+'.jpg')
+            temporary=None
+            try:
+                with tempfile.NamedTemporaryFile(suffix='.jpg',dir=image.parent,delete=False) as handle:temporary=Path(handle.name)
+                if legacy.is_file() and legacy.stat().st_size:shutil.copyfile(legacy,temporary)
+                else:subprocess.run(['ffmpeg','-v','error','-threads','1','-filter_threads','1','-y','-i',str(path),'-map','0:v:0','-frames:v','1','-vf','scale=1024:1024:force_original_aspect_ratio=decrease',str(temporary)],capture_output=True,timeout=20,check=True)
+                if temporary.stat().st_size:os.replace(temporary,image)
+            except (OSError,subprocess.SubprocessError):pass
+            finally:
+                if temporary:temporary.unlink(missing_ok=True)
+        if image.is_file():art=image.as_uri()
+    if not art and cover:art=cover.as_uri()
+    try:duration=float(info.get('duration',0))
+    except (TypeError,ValueError):duration=0
+    return {'url':path.as_uri(),'title':tags.get('title',path.stem),'artist':tags.get('artist','Unknown artist'),'album':tags.get('album','Unknown album'),'art':art,'duration':duration,'track':tags.get('track',tags.get('tracknumber','0')),'date':tags.get('date',''),'genre':tags.get('genre','')}
+
+
+def scan(folder,emit=None):
+    root=Path(folder).expanduser().resolve();cache=cache_directory();cache.mkdir(mode=0o700,parents=True,exist_ok=True);(cache/'art').mkdir(mode=0o700,exist_ok=True)
+    if not root.is_dir():return {'tracks':[],'error':'Choose a folder containing your music.'}
+    db=sqlite3.connect(cache/'index.sqlite',timeout=30)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('CREATE TABLE IF NOT EXISTS tracks (root TEXT,path TEXT,signature TEXT,data TEXT,PRIMARY KEY(root,path))')
+    try:
+        old={path:(signature,json.loads(data)) for path,signature,data in db.execute('SELECT path,signature,data FROM tracks WHERE root=?',(str(root),))}
+        order=lambda tracks:sorted(tracks,key=lambda track:track['url'])
+        if emit:emit({'type':'library','tracks':order([value[1] for value in old.values()]),'cached':True,'complete':False})
+        found=[];skipped=0;covers={};unreadable=[]
+        # Keep DirEntry metadata instead of repeatedly resolving/statting every
+        # path component (particularly expensive on mounted/network libraries).
+        directories=[root]
+        while directories:
+            directory=directories.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):directories.append(Path(entry.path))
+                            elif Path(entry.name).suffix.lower() in EXTENSIONS:found.append(entry)
+                        except OSError:skipped+=1
+            except OSError:unreadable.append(directory);skipped+=1
+        seen=set();tracks=[];pending=[]
+        for entry in sorted(found,key=lambda item:item.path):
+            try:
+                path=Path(entry.path).resolve() if entry.is_symlink() else Path(entry.path)
+                stat=entry.stat()
+                if not stat_types.S_ISREG(stat.st_mode) or str(path) in seen:continue
+                seen.add(str(path))
+                if path.parent not in covers:
+                    cover=next((path.parent/name for name in COVERS if (path.parent/name).is_file()),None)
+                    covers[path.parent]=cover
+                cover=covers[path.parent];cover_stat=cover.stat() if cover else None
+                stamp=(stat.st_mtime_ns,stat.st_size)
+                signature=json.dumps([VERSION,*stamp,str(cover) if cover else '',cover_stat.st_mtime_ns if cover_stat else 0,cover_stat.st_size if cover_stat else 0])
+                cached=old.get(str(path))
+                if cached and cached[0]==signature and (not cached[1]['art'] or Path(unquote(urlparse(cached[1]['art']).path)).is_file()):tracks.append(cached[1])
+                else:pending.append((path,stamp,cover,signature))
+            except OSError:skipped+=1
+        processed=len(seen)-len(pending);total=len(seen)
+        if emit:emit({'type':'progress','processed':processed,'total':total,'changed':len(pending)})
+        # Only a small bounded number of probes/decoders run concurrently.
+        # SQLite remains on the main thread and writes are committed together.
+        preview_sent=bool(old);last_progress=time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4,max(1,os.cpu_count() or 1))) as pool:
+            futures={pool.submit(read_track,path,stamp,cover,cache):(path,stamp,signature) for path,stamp,cover,signature in pending}
+            for future in concurrent.futures.as_completed(futures):
+                path,stamp,signature=futures[future];processed+=1
+                try:
+                    track=future.result()
+                    current=path.stat()
+                    if (current.st_mtime_ns,current.st_size)!=stamp:raise ValueError('File changed while indexing')
+                    if track:
+                        tracks.append(track)
+                        db.execute('INSERT OR REPLACE INTO tracks VALUES (?,?,?,?)',(str(root),str(path),signature,json.dumps(track)))
+                    else:db.execute('DELETE FROM tracks WHERE root=? AND path=?',(str(root),str(path)))
+                except (OSError,ValueError,subprocess.SubprocessError):
+                    skipped+=1;db.execute('DELETE FROM tracks WHERE root=? AND path=?',(str(root),str(path)))
+                if processed%32==0:db.commit()
+                if emit and not preview_sent and len(tracks)>=32:
+                    emit({'type':'library','tracks':order(tracks),'cached':False,'complete':False});preview_sent=True
+                if emit and (time.monotonic()-last_progress>.25 or processed==total):
+                    emit({'type':'progress','processed':processed,'total':total,'changed':len(pending)});last_progress=time.monotonic()
+        # A temporarily unreadable folder must not erase its cached library.
+        for path,record in old.items():
+            if path not in seen and any(Path(path).is_relative_to(folder) for folder in unreadable):
+                tracks.append(record[1]);seen.add(path)
+        for path in old.keys()-seen:db.execute('DELETE FROM tracks WHERE root=? AND path=?',(str(root),path))
+        db.commit()
+        return {'tracks':order(tracks),'error':f'{skipped} unreadable files or folders skipped.' if skipped else '','processed':processed,'total':total,'probed':len(pending)}
+    finally:db.close()
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('folder',nargs='?',default='~/Music');parser.add_argument('--stream',action='store_true');args=parser.parse_args()
+    def emit(data):print(json.dumps(data),flush=True)
+    try:result=scan(args.folder,emit if args.stream else None)
+    except (OSError,sqlite3.Error) as error:result={'tracks':[],'error':str(error)}
+    if args.stream:emit({'type':'library',**result,'complete':True})
+    else:emit(result)

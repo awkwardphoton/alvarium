@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Arch matches the desktop Alvarium runs on, including its Qt 6 version.
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git python python-gobject python-pillow glib2 ffmpeg libxcursor \
+            qt6-declarative qt6-svg fontconfig ttf-dejavu
+      - uses: actions/checkout@v5
+      - name: Run checks
+        run: scripts/run-tests
+      - name: Upload login renders
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: login-renders
+          path: /tmp/alvarium-login-render
+          if-no-files-found: ignore

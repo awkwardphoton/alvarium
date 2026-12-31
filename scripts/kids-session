@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Runs Kids Space as a child's whole session (started by the session's
+# hyprland.lua). Settings live in the child's own home, since the installed
+# copy of Alvarium is read-only. When Kids Space quits, the session ends.
+set -u
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+state="${XDG_CONFIG_HOME:-$HOME/.config}/alvarium-kids"
+mkdir -p "$state"
+export ALVARIUM_KIDS_CONFIG="$state/kids-space.json"
+# Hyprland starts XWayland alongside this script, so DISPLAY may not be set
+# yet. Apps opened from Kids Space inherit it, and X apps such as Steam
+# need it.
+if [[ -z "${DISPLAY:-}" ]]; then
+    for _ in $(seq 50); do
+        display="$(pgrep -u "$(id -u)" -a Xwayland | grep -o ' :[0-9]\+' | head -n 1 | tr -d ' ')"
+        if [[ -n "$display" ]]; then export DISPLAY="$display"; break; fi
+        sleep 0.1
+    done
+fi
+quickshell -p "$root/kids-space.qml" >>"$state/kids-space.log" 2>&1
+hyprctl dispatch 'hl.dsp.exit()'

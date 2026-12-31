@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Send configurable desktop notifications using notify-send (libnotify)."""
+
+import argparse
+import math
+import shlex
+import shutil
+import subprocess
+import time
+
+
+def positive_count(value):
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("count must be at least 1")
+    return count
+
+
+def nonnegative_integer(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("timeout must be 0 or greater")
+    return number
+
+
+def interval_seconds(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("interval must be a finite number, 0 or greater")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Test Alvarium notification popups. Critical notifications stay until dismissed.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  %(prog)s --count 5 --interval 0
+  %(prog)s --count 6 --urgency mixed --interval 0.5
+  %(prog)s --urgency critical --count 1
+  %(prog)s --timeout 0 --body 'Persistent until dismissed'
+  %(prog)s --count 10 --timeout 1500 --interval 0.2
+""",
+    )
+    parser.add_argument("-c", "--count", type=positive_count, default=3,
+                        help="number to send (default: 3)")
+    parser.add_argument("-u", "--urgency", choices=("low", "normal", "critical", "mixed"),
+                        default="normal", help="mixed cycles low/normal/critical (default: normal)")
+    parser.add_argument("-d", "--interval", type=interval_seconds, default=0.35,
+                        help="seconds between notifications; 0 sends a burst (default: 0.35)")
+    parser.add_argument("-t", "--timeout", type=nonnegative_integer, default=5000,
+                        help="expiry in milliseconds; 0 stays until dismissed (default: 5000)")
+    parser.add_argument("--title", default="Notification test", help="notification title")
+    parser.add_argument("--body", default="Testing popup motion, spacing, and dismissal.",
+                        help="notification body; accepts multiline text")
+    parser.add_argument("--app-name", default="Alvarium test", help="displayed application name")
+    parser.add_argument("-i", "--icon", help="icon name or image path")
+    parser.add_argument("--dry-run", action="store_true", help="print commands without sending")
+    args = parser.parse_args()
+
+    if not args.dry_run and not shutil.which("notify-send"):
+        parser.exit(1, "notify-send is missing. On Arch, install the libnotify package.\n")
+
+    urgencies = ("low", "normal", "critical") if args.urgency == "mixed" else (args.urgency,)
+    for index in range(args.count):
+        urgency = urgencies[index % len(urgencies)]
+        title = f"{args.title} ({index + 1}/{args.count}, {urgency})"
+        command = ["notify-send", "--print-id", "--app-name", args.app_name,
+                   "--urgency", urgency, "--expire-time", str(args.timeout)]
+        if args.icon:
+            command += ["--icon", args.icon]
+        command += ["--", title, args.body]
+        if args.dry_run:
+            print(shlex.join(command))
+        else:
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode:
+                parser.exit(1, f"Could not send notification: {result.stderr.strip()}\n")
+            print(f"Sent {index + 1}/{args.count}: {urgency}, ID {result.stdout.strip()}", flush=True)
+            if index + 1 < args.count:
+                time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit(130)

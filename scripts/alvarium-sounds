@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Build Alvarium's system sounds from the sound tokens in design-system/tokens.json.
+
+  alvarium-sounds build [NAME…]    write assets/sounds/NAME.oga, every sound by default
+  alvarium-sounds play NAME        render a sound and play it, without writing it
+  alvarium-sounds list             the sounds and what each is for
+  alvarium-sounds check            check the sound tokens against the schema
+  alvarium-sounds preview NAME     a sound's length and waveform, as JSON
+  alvarium-sounds save             write the sound tokens, then rebuild
+
+The tokens must match design-system/sound.schema.json; --schema checks
+against another. --json uses a sound section other than the saved one, as a
+path to a .json file or as JSON text, as Sound Studio does while you
+experiment; save requires it.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import jsonschema
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SCHEMA = ROOT / 'design-system/sound.schema.json'
+TOKENS = ROOT / 'design-system/tokens.json'
+OUT = ROOT / 'assets/sounds'
+
+NOTE_REGEX = re.compile(r'^([A-G])(#|b)?(-?[0-9])$')
+PITCH_CLASSES = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
+MODES = {
+    'major': (0, 2, 4, 5, 7, 9, 11),
+    'minor': (0, 2, 3, 5, 7, 8, 10),
+    'majorPentatonic': (0, 2, 4, 7, 9),
+    'minorPentatonic': (0, 3, 5, 7, 10),
+}
+SIXTY_DB = math.log(1000)
+
+
+def midi(note: str) -> int:
+    match = NOTE_REGEX.match(note)
+    if not match:
+        raise ValueError(f'Not a note: {note}')
+    letter, accidental, octave = match.groups()
+    return PITCH_CLASSES[letter] + {'#': 1, 'b': -1, None: 0}[accidental] + (int(octave) + 1) * 12
+
+
+def frequency(note: str, tuning: dict) -> float:
+    return tuning['a4'] * 2 ** ((midi(note) - 69) / 12)
+
+
+def check_note(note: str, scale: dict):
+    degree = (midi(note) - midi(scale['root'] + '4')) % 12
+    if degree not in MODES[scale['mode']]:
+        raise ValueError(f'{note} is not in {scale["root"]} {scale["mode"]}')
+    if not midi(scale['lowest']) <= midi(note) <= midi(scale['highest']):
+        raise ValueError(f'{note} is outside {scale["lowest"]}–{scale["highest"]}')
+
+
+def validate_schema(sound_data: dict, schema_path: Path) -> list[str]:
+    """Validate sound configuration against a standardized JSON Schema."""
+    if not schema_path.exists():
+        return [f"Schema file not found: {schema_path}"]
+
+    schema = json.loads(schema_path.read_text())
+    validator = jsonschema.Draft202012Validator(schema)
+    errors = []
+
+    for err in validator.iter_errors(sound_data):
+        path = " -> ".join(map(str, err.absolute_path)) or "root"
+        errors.append(f"[{path}] {err.message}")
+
+    return errors
+
+
+def length_ms(sound: dict, item: dict) -> float:
+    shape = sound['envelopes'][item['envelope']]
+    return (
+        sound['stagger'][item['stagger']] * (len(item['notes']) - 1)
+        + shape['decayMs']
+        + sound['space']['decayMs'] / 2
+        + sound['format']['tailMs']
+    )
+
+
+def check(sound: dict, schema_path: Path) -> list[str]:
+    """Validate schema compliance and semantic cross-references (notes, scales, keys)."""
+    errors = validate_schema(sound, schema_path)
+    if errors:
+        return errors
+
+    scale = sound['scale']
+    for edge in ('lowest', 'highest'):
+        try:
+            check_note(scale[edge], dict(scale, lowest='C0', highest='B9'))
+        except ValueError as error:
+            errors.append(f'sound.scale.{edge}: {error}')
+
+    for name, item in sound['sounds'].items():
+        for key, group in (('timbre', 'timbres'), ('envelope', 'envelopes'), ('stagger', 'stagger'), ('level', 'levels')):
+            if item[key] not in sound[group]:
+                errors.append(f'sound.sounds.{name}.{key}: there is no {key} called {item[key]}')
+        for note in item['notes']:
+            try:
+                check_note(note, scale)
+            except ValueError as error:
+                errors.append(f'sound.sounds.{name}.notes: {error}')
+        if not errors and length_ms(sound, item) > sound['maxLengthMs']:
+            errors.append(f'sound.sounds.{name} would last {length_ms(sound, item):.0f} ms, over {sound["maxLengthMs"]} ms')
+
+    return errors
+
+
+def waveform(samples: np.ndarray, points: int = 240) -> list[float]:
+    mono = np.abs(samples).max(axis=1)
+    slices = np.array_split(mono, points)
+    return [round(float(part.max()) if len(part) else 0.0, 4) for part in slices]
+
+
+def recipe(sound: dict, name: str) -> dict:
+    try:
+        return sound['sounds'][name]
+    except KeyError:
+        raise ValueError(f'No sound called {name}') from None
+
+
+def seed(name: str, salt: int) -> int:
+    return sum(map(ord, name)) * 7919 + salt
+
+
+def envelope(t: np.ndarray, attack: float, decay: float) -> np.ndarray:
+    rise = np.where(t < attack, 0.5 - 0.5 * np.cos(np.pi * np.clip(t / max(attack, 1e-6), 0, 1)), 1.0)
+    return rise * np.exp(-SIXTY_DB * t / decay)
+
+
+def lowpass(signal: np.ndarray, coefficient: float) -> np.ndarray:
+    out = np.empty_like(signal)
+    state = 0.0
+    for index, value in enumerate(signal):
+        state += coefficient * (value - state)
+        out[index] = state
+    return out
+
+
+def voice(note: str, timbre: dict, shape: dict, sound: dict, rate: int, length: int, rng: np.random.Generator) -> np.ndarray:
+    t = np.arange(length) / rate
+    base = frequency(note, sound['tuning'])
+    attack, decay = shape['attackMs'] / 1000, shape['decayMs'] / 1000
+    out = np.zeros(length)
+
+    for ratio, gain in timbre['partials']:
+        if base * ratio >= rate / 2:
+            continue
+        out += gain * np.sin(2 * np.pi * base * ratio * t) * envelope(t, attack, decay / ratio ** timbre['upperDamping'])
+
+    sub = timbre.get('sub')
+    if sub:
+        out += sub['gain'] * np.sin(2 * np.pi * base * sub['ratio'] * t) * envelope(t, sub['attackMs'] / 1000, decay * 1.2)
+
+    if timbre.get('strike'):
+        click = rng.standard_normal(length) * np.exp(-t / 0.003)
+        out += timbre['strike'] * lowpass(click, min(1.0, 2 * np.pi * base * 4 / rate))
+
+    return out
+
+
+def room(signal: np.ndarray, space: dict, rate: int, rng: np.random.Generator) -> np.ndarray:
+    length = int(space['decayMs'] / 1000 * rate)
+    t = np.arange(length) / rate
+    delay = int(space['preDelayMs'] / 1000 * rate)
+    sides = []
+
+    for _ in range(2):
+        impulse = lowpass(rng.standard_normal(length), 1 - space['tone']) * np.exp(-SIXTY_DB * t / (space['decayMs'] / 1000))
+        impulse = np.concatenate([np.zeros(delay), impulse / np.sqrt(np.sum(impulse ** 2))])
+        size = len(signal) + len(impulse) - 1
+        wet = np.fft.irfft(np.fft.rfft(signal, size) * np.fft.rfft(impulse, size), size)[:len(signal)]
+        sides.append(wet)
+
+    return np.stack(sides, axis=1)
+
+
+def render(sound: dict, name: str) -> np.ndarray:
+    item = recipe(sound, name)
+    timbre, shape = sound['timbres'][item['timbre']], sound['envelopes'][item['envelope']]
+    rate, space = sound['format']['sampleRate'], sound['space']
+
+    for note in item['notes']:
+        check_note(note, sound['scale'])
+
+    stagger = sound['stagger'][item['stagger']] / 1000
+    seconds = length_ms(sound, item) / 1000
+    if seconds * 1000 > sound['maxLengthMs']:
+        raise ValueError(f'{name} would last {seconds * 1000:.0f} ms, over {sound["maxLengthMs"]} ms')
+    length = int(seconds * rate)
+
+    rng = np.random.default_rng(seed(name, 1))
+    dry = np.zeros(length)
+
+    for index, note in enumerate(item['notes']):
+        start = int(index * stagger * rate)
+        dry[start:] += voice(note, timbre, shape, sound, rate, length - start, rng)
+
+    wet = room(dry, space, rate, np.random.default_rng(seed(name, 2)))
+    out = (1 - space['mix']) * dry[:, None] + space['mix'] * wet
+
+    tail = int(sound['format']['tailMs'] / 1000 * rate)
+    out[-tail:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, tail)))[:, None]
+
+    level = sound['levels'][item['level']]
+    if level > 0:
+        raise ValueError(f'Level {item["level"]} is above full scale')
+
+    out *= 10 ** (level / 20) / np.max(np.abs(out))
+    if sound['format']['channels'] == 1:
+        out = out.mean(axis=1, keepdims=True)
+
+    return out.astype(np.float32)
+
+
+def encode(samples: np.ndarray, rate: int, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp.oga')
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-y', '-f', 'f32le', '-ar', str(rate), '-ac', str(samples.shape[1]),
+        '-i', 'pipe:', '-c:a', 'libvorbis', '-q:a', '6', '-map_metadata', '-1',
+        '-fflags', '+bitexact', '-flags:a', '+bitexact', str(temporary)
+    ], input=samples.tobytes(), check=True)
+    temporary.replace(path)
+
+
+def play(samples: np.ndarray, rate: int):
+    subprocess.run([
+        'pw-play', '--raw', '--rate', str(rate), '--channels', str(samples.shape[1]), '--format', 'f32', '-'
+    ], input=samples.tobytes(), check=True)
+
+
+def build_all(sound: dict, names: list[str], out: Path) -> list[Path]:
+    built = []
+    for name in names or sound['sounds']:
+        path = out / (name + '.oga')
+        encode(render(sound, name), sound['format']['sampleRate'], path)
+        built.append(path)
+    return built
+
+
+def save(sound: dict, schema_path: Path) -> list[str]:
+    tokens = json.loads(TOKENS.read_text()) if TOKENS.exists() else {}
+    tokens['sound'] = {key: value for key, value in sound.items() if key != '$schema'}
+    temporary = TOKENS.with_suffix('.tmp')
+    temporary.write_text(json.dumps(tokens, indent=2, ensure_ascii=False) + '\n')
+    temporary.replace(TOKENS)
+
+    build_script = ROOT / 'alvarium-web/tools/build.py'
+    if build_script.exists():
+        subprocess.run([sys.executable, str(build_script)], check=True, capture_output=True)
+
+    built = build_all(tokens['sound'], [], OUT)
+    if OUT.exists():
+        for stale in OUT.glob('*.oga'):
+            if stale.stem not in tokens['sound']['sounds']:
+                stale.unlink()
+
+    return [str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path) for path in built]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--schema', type=Path, default=DEFAULT_SCHEMA, help='path to json schema file for sound validation')
+    commands = parser.add_subparsers(dest='command', required=True)
+
+    build = commands.add_parser('build')
+    build.add_argument('names', nargs='*')
+    build.add_argument('--out', type=Path, default=OUT)
+    build.add_argument('--json', help='path to a .json file or a raw JSON string')
+
+    for name in ('play', 'preview'):
+        command = commands.add_parser(name)
+        command.add_argument('name')
+        command.add_argument('--json', help='path to a .json file or a raw JSON string')
+        if name == 'preview':
+            command.add_argument('--play', action='store_true', help='play it as well')
+
+    commands.add_parser('check').add_argument('--json', help='path to a .json file or a raw JSON string')
+    commands.add_parser('save').add_argument('--json', required=True, help='path to a .json file or a raw JSON string')
+    commands.add_parser('list')
+
+    args = parser.parse_args()
+    reports = args.command in ('check', 'preview', 'save')
+
+    try:
+        if getattr(args, 'json', None):
+            raw_val = args.json.strip()
+            path_val = Path(raw_val)
+            if path_val.is_file():
+                raw_data = json.loads(path_val.read_text())
+            else:
+                raw_data = json.loads(raw_val)
+            sound = raw_data.get('sound', raw_data)
+        else:
+            raw_tokens = json.loads(TOKENS.read_text())
+            sound = raw_tokens.get('sound', raw_tokens)
+
+        if getattr(args, 'json', None) or reports:
+            errors = check(sound, args.schema)
+            if errors:
+                raise ValueError('\n'.join(errors))
+
+        if args.command == 'list':
+            for name, item in sound['sounds'].items():
+                print(f'{name}: {item.get("description", "")} ({item["timbre"]}, {" ".join(item["notes"])})')
+        elif args.command == 'check':
+            print(json.dumps({'ok': True, 'errors': []}))
+        elif args.command in ('play', 'preview'):
+            samples = render(sound, args.name)
+            if args.command == 'preview':
+                print(json.dumps({
+                    'ok': True,
+                    'errors': [],
+                    'durationMs': round(len(samples) / sound['format']['sampleRate'] * 1000),
+                    'waveform': waveform(samples)
+                }), flush=True)
+            if args.command == 'play' or args.play:
+                play(samples, sound['format']['sampleRate'])
+        elif args.command == 'save':
+            print(json.dumps({'ok': True, 'errors': [], 'built': save(sound, args.schema)}))
+        else:
+            for path in build_all(sound, args.names, args.out):
+                print(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
+
+    except (ValueError, KeyError, TypeError) as error:
+        message = str(error) if isinstance(error, ValueError) else f'Unreadable sound section: {error}'
+        if reports:
+            print(json.dumps({'ok': False, 'errors': message.split('\n')}))
+            sys.exit(1)
+        sys.exit(f'alvarium-sounds: {message}')
+
+
+if __name__ == '__main__':
+    main()

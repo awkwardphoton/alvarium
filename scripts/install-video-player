@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p -- "$applications_dir"
+python3 - "$config_dir" "$applications_dir" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+target = Path(sys.argv[2]) / 'org.alvarium.Player.desktop'
+# Desktop Exec quoting is not shell quoting; escape its reserved characters.
+launcher = str(root / 'scripts' / 'video-player')
+quoted = launcher.replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
+target.write_text(f'''[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Alvarium Player
+GenericName=Video Player
+Comment=Play videos with mpv and Alvarium controls
+Exec="{quoted}" %f
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=video;movie;film;mpv;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-flv;video/x-ms-wmv;video/mp2t;video/3gpp;video/3gpp2;application/ogg;
+StartupNotify=true
+StartupWMClass=org.alvarium.Player
+''')
+print(target)
+PY
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$applications_dir"
+fi

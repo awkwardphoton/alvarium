@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs the Settings › Accounts test as "jordan" against a throwaway /etc,
+# in a Wayland session.
+# ACCOUNTS_CAPTURE=<file.png> saves a screenshot.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.accounts-page-runtime-XXXXXX.qml")"
+fake="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$fake"' EXIT
+cp "$root/scripts/tests/accounts-page-runtime.qml" "$test_file"
+mkdir -p "$fake/etc"
+printf 'jordan:x:1000:1000:Jordan:/home/jordan:/bin/bash\nadam:x:1001:982:Riley:/home/riley:/bin/bash\n' >"$fake/etc/passwd"
+printf 'wheel:x:998:jordan\n' >"$fake/etc/group"
+output="$(USER=jordan ALVARIUM_ACCOUNT_ROOT="$fake" ALVARIUM_ACCOUNT_DRY_RUN=1 \
+    timeout 40 quickshell -p "$test_file" 2>&1 || true)"
+if ! grep -q ACCOUNTS_PAGE_RUNTIME_PASS <<<"$output"; then
+    grep -E "ACCOUNTS|ERROR|caused by|qml:" <<<"$output" >&2 || true
+    echo "accounts page runtime: FAIL" >&2
+    exit 1
+fi
+grep -q "miarose" "$fake/commands.log"
+echo "accounts page runtime: PASS"

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Move this account from Strix (the name before Alvarium) to Alvarium.
+
+Without --apply it only prints what it would do. With --apply, for your
+account only:
+
+- ~/.config/strix moves to ~/.config/alvarium, and ~/.config/strix becomes a
+  symlink to it, so anything that still says strix keeps working;
+- the same for ~/.local/share/strix, ~/.local/state/strix, ~/.cache/strix and
+  ~/.cache/strix-kids (chats, venvs, caches), and ~/.config/hypr/strix-monitors.lua;
+- ~/.config/hypr/hyprland.lua says alvarium where it said strix (backed up
+  first as hyprland.lua.strix-backup-DATE);
+- the org.strix.* app entries and strix-* user units are replaced by
+  alvarium-* ones, and the units that were enabled stay enabled;
+- Alvarium Cursors are installed and activated if Strix Cursors were in use.
+
+System parts are left as they are: /opt/strix, /etc/strix, the strix login
+theme and session, sudoers and polkit rules, and the boot splash and its boot
+entry. They keep working; the Alvarium code falls back to the strix helpers
+and account types. Re-run scripts/install for them when you want, but never the
+boot splash: scripts/install-plymouth-theme refuses while the Strix one is there.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', HOME / '.config'))
+DATA = Path(os.environ.get('XDG_DATA_HOME', HOME / '.local/share'))
+STATE = Path(os.environ.get('XDG_STATE_HOME', HOME / '.local/state'))
+CACHE = Path(os.environ.get('XDG_CACHE_HOME', HOME / '.cache'))
+ROOT = Path(__file__).resolve().parent.parent
+STAMP = time.strftime('%Y%m%d-%H%M%S')
+SYSTEM = ['/opt/strix', '/etc/strix', '/usr/share/sddm/themes/strix', '/usr/share/wayland-sessions/strix.desktop',
+          '/etc/sudoers.d/strix-sddm-sync', '/usr/local/libexec/strix-account', '/usr/share/plymouth/themes/strix',
+          '/boot/loader/entries/strix-splash.conf']
+
+
+def rename(text):
+    return text.replace('strix', 'alvarium').replace('Strix', 'Alvarium').replace('STRIX', 'ALVARIUM')
+
+
+class Migration:
+    def __init__(self, apply):
+        self.apply = apply
+        self.changed = 0
+
+    def say(self, text):
+        print(('' if self.apply else 'would: ') + text)
+        self.changed += 1
+
+    def run(self, command, check=False):
+        self.say(' '.join(str(part) for part in command))
+        if self.apply:
+            return subprocess.run([str(part) for part in command], check=check).returncode == 0
+        return True
+
+    def move_with_link(self, old, new):
+        """old moves to new and old becomes a relative symlink to it."""
+        if old.is_symlink() or not old.exists():
+            return
+        if new.exists() or new.is_symlink():
+            print(f'skip: {old} and {new} both exist; merge them by hand')
+            return
+        self.say(f'move {old} to {new}, and link {old} to it')
+        if self.apply:
+            new.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(old, new)
+            os.symlink(os.path.relpath(new, old.parent), old)
+
+    def rewrite(self, path, backup=True):
+        text = path.read_text()
+        new = rename(text)
+        if new == text:
+            return
+        self.say(f'say alvarium instead of strix in {path}' + (' (backed up)' if backup else ''))
+        if self.apply:
+            if backup:
+                shutil.copy2(path, path.with_name(f'{path.name}.strix-backup-{STAMP}'))
+            temporary = path.with_name(f'.{path.name}.alvarium-new')
+            temporary.write_text(new)
+            shutil.copymode(path, temporary)
+            os.replace(temporary, path)
+
+    def checkout(self):
+        self.move_with_link(CONFIG / 'strix', CONFIG / 'alvarium')
+
+    def data(self):
+        for base, name in ((DATA, 'strix'), (STATE, 'strix'), (CACHE, 'strix'), (CACHE, 'strix-kids')):
+            self.move_with_link(base / name, base / rename(name))
+
+    def hyprland(self):
+        hypr = CONFIG / 'hypr'
+        self.move_with_link(hypr / 'strix-monitors.lua', hypr / 'alvarium-monitors.lua')
+        config = hypr / 'hyprland.lua'
+        if config.is_file() and not config.is_symlink():
+            self.rewrite(config)
+
+    def desktop_entries(self):
+        replaced = False
+        for old in sorted((DATA / 'applications').glob('org.strix.*.desktop')):
+            new = old.with_name(rename(old.name))
+            if new.exists():
+                continue
+            self.say(f'replace {old.name} with {new.name}')
+            replaced = True
+            if self.apply:
+                new.write_text(rename(old.read_text()))
+                old.unlink()
+        if replaced and shutil.which('update-desktop-database'):
+            self.run(['update-desktop-database', DATA / 'applications'])
+
+    def units(self):
+        folder = CONFIG / 'systemd/user'
+        old_units = sorted(path for path in folder.glob('strix-*') if path.is_file() and not path.is_symlink())
+        if not old_units:
+            return
+        enabled = [unit.name for unit in old_units
+                   if subprocess.run(['systemctl', '--user', 'is-enabled', '--quiet', unit.name]).returncode == 0]
+        active = [unit.name for unit in old_units
+                  if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit.name]).returncode == 0]
+        for name in active:
+            self.run(['systemctl', '--user', 'stop', name])
+        for name in enabled:
+            self.run(['systemctl', '--user', 'disable', name])
+        for unit in old_units:
+            new = unit.with_name(rename(unit.name))
+            self.say(f'replace {unit.name} with {new.name}')
+            if self.apply:
+                new.write_text(rename(unit.read_text()))
+                unit.unlink()
+        self.run(['systemctl', '--user', 'daemon-reload'])
+        for name in enabled:
+            self.run(['systemctl', '--user', 'enable', rename(name)])
+        for name in active:
+            self.run(['systemctl', '--user', 'start', rename(name)])
+
+    def cursors(self):
+        old = CONFIG / 'environment.d/50-strix-cursor.conf'
+        if not old.is_file():
+            return
+        size = re.search(r'^XCURSOR_SIZE=(\d+)', old.read_text(), re.M)
+        if self.run([ROOT / 'scripts/install-cursor-theme']) and \
+                self.run([ROOT / 'scripts/activate-cursor-theme', '--size', size.group(1) if size else '24']):
+            self.say(f'remove {old}')
+            if self.apply:
+                old.unlink()
+
+    def report_system(self):
+        found = [path for path in SYSTEM if os.path.lexists(path)]
+        if found:
+            print('\nLeft as they are (system parts from before the rename, still working):')
+            for path in found:
+                print(f'  {path}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--apply', action='store_true', help='make the changes (without it, only print them)')
+    args = parser.parse_args()
+    if os.geteuid() == 0:
+        sys.exit('migrate-from-strix: run it as yourself, not as root')
+    job = Migration(args.apply)
+    for step in (job.checkout, job.data, job.hyprland, job.desktop_entries, job.units, job.cursors):
+        step()
+    job.report_system()
+    if not job.changed:
+        print('Nothing to move: this account has no Strix files left.')
+    elif not args.apply:
+        print('\nNothing changed yet. Run again with --apply to do this.')
+    else:
+        print('\nDone. Reload the shell (Super+Shift+R) or log out and back in.')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Installed to /usr/share/polkit-1/actions by scripts/install-alvarium-system. -->
+<policyconfig>
+  <vendor>Alvarium</vendor>
+  <action id="org.alvarium.accounts.manage">
+    <description>Manage Alvarium accounts</description>
+    <message>Adding accounts and choosing who is a grown-up needs an administrator's password</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/alvarium-account</annotate>
+  </action>
+  <!-- Making a new account a child only takes freedom away, so it needs no password. -->
+  <action id="org.alvarium.accounts.restrict-self">
+    <description>Make this a child's account</description>
+    <message>Set this account up for a child</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/alvarium-account-restrict-self</annotate>
+  </action>
+</policyconfig>

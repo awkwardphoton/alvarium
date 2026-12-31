@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Installs what Kids Space's book reader needs to find words in scanned books
+# and to listen to a child reading, for every account (a child's included):
+# Tesseract (pacman), Vosk from PyPI in /opt/alvarium-reading, and Vosk's small
+# US English model in /usr/share/vosk-models.
+#
+#   sudo scripts/install-kids-reading
+#
+# Without them books still open and turn pages; PDFs with their own text can
+# still be read aloud. scripts/kids-book moves into /opt/alvarium-reading by
+# itself when the system Python has no Vosk. Rerun after a Python upgrade.
+set -euo pipefail
+vosk_version=0.3.45
+model=vosk-model-small-en-us-0.15
+model_url="https://alphacephei.com/vosk/models/$model.zip"
+# The SHA-256 of the model archive downloaded 2026-11-10.
+model_sha256=30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498
+venv=/opt/alvarium-reading
+models=/usr/share/vosk-models
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Run with sudo: sudo $0" >&2
+    exit 1
+fi
+staging="$(mktemp -d)"
+trap 'rm -rf -- "$staging"' EXIT
+
+if command -v pacman >/dev/null; then
+    echo "Installing Tesseract"
+    pacman -S --needed --noconfirm tesseract tesseract-data-eng
+elif ! command -v tesseract >/dev/null; then
+    echo "Install tesseract and its English data with your package manager for scanned books." >&2
+fi
+
+if [[ "$("$venv/bin/pip" show vosk 2>/dev/null | sed -n 's/^Version: //p')" != "$vosk_version" ]] \
+    || ! "$venv/bin/python" -c 'import vosk' 2>/dev/null; then
+    echo "Installing Vosk $vosk_version"
+    rm -rf -- "$venv"
+    python3 -m venv "$venv"
+    "$venv/bin/pip" install --quiet --disable-pip-version-check "vosk==$vosk_version"
+    chmod -R go+rX,go-w "$venv"
+fi
+
+if [[ ! -d "$models/$model/am" ]]; then
+    echo "Downloading the $model speech model (about 40 MB)"
+    curl -fL --progress-bar -o "$staging/$model.zip" "$model_url"
+    echo "$model_sha256  $staging/$model.zip" | sha256sum --check --quiet
+    install -d -m 755 "$models"
+    (cd "$staging" && unzip -q "$model.zip")
+    rm -rf -- "${models:?}/$model"
+    cp -r "$staging/$model" "$models/"
+    chmod -R go+rX,go-w "$models/$model"
+fi
+
+echo "Checking"
+"$venv/bin/python" -c "import vosk; vosk.SetLogLevel(-1); vosk.Model('$models/$model')"
+echo "Done. Practice reading appears in Kids Space books the next time one opens."

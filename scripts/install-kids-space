@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Adds Kids Space to your own app launcher, to open from your desktop. A
+# child's account doesn't need this: it gets Kids Space as its whole session
+# (scripts/install-alvarium-system).
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p -- "$applications_dir"
+python3 - "$config_dir" "$applications_dir" <<'PY'
+from pathlib import Path
+import sys
+root, applications = map(Path, sys.argv[1:])
+def escape(path):
+    return str(path).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
+target = applications / 'org.alvarium.KidsSpace.desktop'
+target.write_text(f'''[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Kids Space
+GenericName=Launcher for children
+Comment=A full-screen space with only the apps, videos and books you allow
+Exec="{escape(root / 'scripts/kids-space')}"
+Icon={root / 'assets/icons/kids-space.svg'}
+Terminal=false
+Categories=Education;
+Keywords=kids;children;child;family;parental;
+StartupNotify=false
+''')
+print(target)
+PY
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true

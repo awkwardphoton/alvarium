@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Alvarium appearance changes for the login screen
+
+[Path]
+PathChanged=%h/.config/alvarium/.cache/dynamic-colors.json
+PathChanged=%h/.config/alvarium/settings.json
+PathChanged=%h/.config/alvarium/themes/custom.json
+
+[Install]
+WantedBy=default.target

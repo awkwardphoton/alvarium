@@ -1,0 +1,109 @@
+{
+  "name": "Alvarium-Cursors",
+  "displayName": "Alvarium Cursors",
+  "inherits": "Adwaita",
+  "sizes": [
+    16,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96
+  ],
+  "cursors": {
+    "default": {
+      "source": "arrow.svg",
+      "hotspot": [
+        4,
+        4
+      ],
+      "aliases": [
+        "left_ptr",
+        "arrow",
+        "top_left_arrow",
+        "left-arrow"
+      ]
+    },
+    "pointer": {
+      "source": "hand.svg",
+      "hotspot": [
+        9.5,
+        3
+      ],
+      "aliases": [
+        "hand",
+        "hand1",
+        "hand2",
+        "pointing_hand",
+        "e29285e634086352946a0e7090d73106",
+        "9d800788f1b08800ae810202380a0822"
+      ]
+    },
+    "text": {
+      "source": "text.svg",
+      "hotspot": [
+        12,
+        11
+      ],
+      "aliases": [
+        "xterm",
+        "ibeam"
+      ]
+    },
+    "crosshair": {
+      "source": "crosshair.svg",
+      "hotspot": [
+        12,
+        12
+      ],
+      "aliases": [
+        "cross",
+        "cross_reverse",
+        "diamond_cross",
+        "tcross"
+      ]
+    },
+    "cell": {
+      "source": "plus.svg",
+      "hotspot": [
+        12,
+        12
+      ],
+      "aliases": [
+        "plus"
+      ]
+    }
+  },
+  "variants": [
+    {
+      "name": "Alvarium-Cursors-Magic",
+      "displayName": "Alvarium Cursors (magic pointer)",
+      "inherits": "Alvarium-Cursors",
+      "comment": "The magic pointer's cursor: the arrow with its sparkle, animated. Everything else comes from Alvarium Cursors.",
+      "cursors": {
+        "default": {
+          "source": "arrow-magic.svg",
+          "hotspot": [
+            4,
+            4
+          ],
+          "aliases": [
+            "left_ptr",
+            "arrow",
+            "top_left_arrow",
+            "left-arrow",
+            "crosshair",
+            "cross",
+            "tcross"
+          ],
+          "animation": {
+            "generator": "arrow-magic.py",
+            "frames": 24,
+            "delay": 100
+          }
+        }
+      }
+    }
+  ]
+}

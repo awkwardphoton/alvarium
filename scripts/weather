@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Fetch current weather from wttr.in and print it as one JSON object for Weather.qml."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+TIMEOUT = 15
+
+# wttr.in reports WorldWeatherOnline condition codes.
+CLEAR = {113}
+PARTLY_CLOUDY = {116}
+CLOUDY = {119, 122}
+MIST = {143, 149}
+FOG = {248, 260}
+LIGHT_RAIN = {176, 263, 266, 293, 296, 353}
+RAIN = {299, 302, 356}
+HEAVY_RAIN = {305, 308, 359}
+SNOW_SHOWERS = {179, 368}
+LIGHT_SNOW = {323, 326}
+SNOW = {227, 329, 332}
+HEAVY_SNOW = {230, 335, 338, 371}
+SLEET = {182, 185, 281, 284, 311, 317, 362, 365}
+HAIL = {350, 374, 377}
+THUNDER = {200, 386, 389}
+MIXED = {314, 320, 392, 395}
+WINDY_KMPH = 40
+HOT_C = 30
+EXTREME_HOT_C = 38
+COLD_C = -10
+
+
+def symbol(code, is_day=True, wind_kmph=0, temperature_c=None, description=''):
+    """Material Symbols name for a condition code."""
+    # Extreme temperature and strong wind say more than a dry sky does.
+    if code in CLEAR | PARTLY_CLOUDY | CLOUDY:
+        if temperature_c is not None and temperature_c >= EXTREME_HOT_C:
+            return 'emergency_heat_2'
+        if temperature_c is not None and temperature_c >= HOT_C:
+            return 'heat'
+        if temperature_c is not None and temperature_c <= COLD_C:
+            return 'severe_cold'
+        if wind_kmph >= WINDY_KMPH:
+            return 'air'
+    if code in CLEAR:
+        if not is_day:
+            return 'partly_cloudy_night'
+        return 'clear_day' if description.strip().lower() == 'clear' else 'sunny'
+    if code in PARTLY_CLOUDY:
+        return 'partly_cloudy_day' if is_day else 'partly_cloudy_night'
+    if code in SNOW_SHOWERS:
+        return 'sunny_snowing' if is_day else 'weather_snowy'
+    for codes, name in ((CLOUDY, 'cloud'), (MIST, 'mist'), (FOG, 'foggy'), (LIGHT_RAIN, 'rainy_light'),
+                        (RAIN, 'rainy'), (HEAVY_RAIN, 'rainy_heavy'), (LIGHT_SNOW, 'weather_snowy'), (SNOW, 'snowing'),
+                        (HEAVY_SNOW, 'snowing_heavy'), (SLEET, 'rainy_snow'), (HAIL, 'weather_hail'),
+                        (THUNDER, 'thunderstorm'), (MIXED, 'weather_mix')):
+        if code in codes:
+            return name
+    return 'cloud'
+
+
+def is_daytime(astronomy, timezone, now=None):
+    """Whether it is between sunrise and sunset at the location; daytime if unknown."""
+    try:
+        zone = ZoneInfo(timezone)
+        local = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(zone)
+    except (ValueError, TypeError, LookupError):
+        return True
+    return daytime_at(astronomy, local)
+
+
+def daytime_at(astronomy, local):
+    """Whether a local time is between that day's sunrise and sunset; daytime if unknown."""
+    try:
+        def at(value):
+            moment = datetime.datetime.strptime(value.strip(), '%I:%M %p').time()
+            return datetime.datetime.combine(local.date(), moment, local.tzinfo)
+        return at(astronomy['sunrise']) <= local < at(astronomy['sunset'])
+    except (KeyError, ValueError, TypeError):
+        return True
+
+
+def local_now(timezone, now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        return now.astimezone(ZoneInfo(timezone))
+    except (ValueError, TypeError, LookupError):
+        return now.astimezone()
+
+
+HOURLY_COUNT = 7
+
+
+def forecast(data, local, imperial):
+    """Today's high and low, the coming three-hourly slots and the daily outlook."""
+    temperature = 'tempF' if imperial else 'tempC'
+    slots, daily = [], []
+    for day in data.get('weather', []):
+        try:
+            date = datetime.date.fromisoformat(day['date'])
+        except (KeyError, ValueError):
+            continue
+        astronomy = (day.get('astronomy') or [{}])[0]
+        midday = None
+        for hour in day.get('hourly', []):
+            moment = datetime.datetime.combine(date, datetime.time(int(hour['time']) // 100), local.tzinfo)
+            code = int(hour['weatherCode'])
+            is_day = daytime_at(astronomy, moment)
+            entry = {'time': moment.strftime('%H:%M'), 'temperature': int(hour[temperature]), 'code': code, 'isDay': is_day,
+                     'symbol': symbol(code, is_day, int(hour.get('windspeedKmph', 0)), int(hour['tempC']),
+                                      hour['weatherDesc'][0]['value'])}
+            if moment > local:
+                slots.append(entry)
+            if moment.hour == 12:
+                midday = dict(entry, isDay=True, symbol=symbol(code, True, int(hour.get('windspeedKmph', 0)), int(hour['tempC']),
+                                                              hour['weatherDesc'][0]['value']))
+        daily.append({'date': date.isoformat(), 'high': int(day['maxtempF' if imperial else 'maxtempC']),
+                      'low': int(day['mintempF' if imperial else 'mintempC']),
+                      'code': midday['code'] if midday else None, 'symbol': midday['symbol'] if midday else 'cloud'})
+    today = daily[0] if daily else {}
+    return {'high': today.get('high'), 'low': today.get('low'), 'hourly': slots[:HOURLY_COUNT - 1], 'daily': daily}
+
+
+def parse(data, timezone='', units='metric', now=None):
+    current = data['current_condition'][0]
+    area = (data.get('nearest_area') or [{}])[0]
+    astronomy = data['weather'][0]['astronomy'][0]
+    code = int(current['weatherCode'])
+    description = current['weatherDesc'][0]['value'].strip()
+    day = is_daytime(astronomy, timezone, now)
+    local = local_now(timezone, now)
+    imperial = units == 'imperial'
+    name = ', '.join(part for part in (area.get('areaName', [{}])[0].get('value', ''),
+                                       area.get('country', [{}])[0].get('value', '')) if part)
+    result = {
+        'ok': True,
+        'location': name,
+        'description': description,
+        'code': code,
+        'symbol': symbol(code, day, int(current.get('windspeedKmph', 0)), int(current['temp_C']), description),
+        'temperature': int(current['temp_F' if imperial else 'temp_C']),
+        'feelsLike': int(current['FeelsLikeF' if imperial else 'FeelsLikeC']),
+        'unit': '°F' if imperial else '°C',
+        'isDay': day,
+        'updatedAt': int((now or datetime.datetime.now(datetime.timezone.utc)).timestamp() * 1000),
+    }
+    try:
+        result.update(forecast(data, local, imperial))
+    except (KeyError, ValueError, TypeError, IndexError):
+        pass  # Current conditions still stand without a forecast.
+    # The forecast row leads with the current reading.
+    result['hourly'] = [{'time': 'Now', 'temperature': result['temperature'], 'code': code, 'isDay': day,
+                         'symbol': result['symbol']}] + result.get('hourly', [])
+    return result
+
+
+def fetch(location, query):
+    url = 'https://wttr.in/' + urllib.parse.quote(location) + '?' + query
+    request = urllib.request.Request(url, headers={'User-Agent': 'curl/8 (Alvarium weather)'})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.read().decode()
+
+
+def cache_path(location, units):
+    root = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'alvarium'
+    root.mkdir(parents=True, exist_ok=True)
+    return root / 'weather.json', (location, units)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--location', default='', help='Place name, airport code or "lat,lon"; empty lets wttr.in guess from your IP')
+    parser.add_argument('--units', choices=('metric', 'imperial'), default='metric')
+    args = parser.parse_args()
+    path, key = cache_path(args.location, args.units)
+    try:
+        data = json.loads(fetch(args.location, 'format=j1'))
+        timezone = fetch(args.location, 'format=%Z').strip()
+        result = parse(data, timezone, args.units)
+        path.write_text(json.dumps({'key': list(key), 'result': result}))
+    except Exception as error:  # Network, HTTP and malformed responses all fall back to the cache.
+        try:
+            cached = json.loads(path.read_text())
+            if cached['key'] != list(key):
+                raise ValueError('cached weather is for another location')
+            result = dict(cached['result'], stale=True, error=str(error))
+        except (OSError, ValueError, KeyError):
+            result = {'ok': False, 'error': str(error)}
+    print(json.dumps(result))
+    return 0 if result.get('ok') else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

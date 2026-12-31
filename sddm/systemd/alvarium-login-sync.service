@@ -1,0 +1,6 @@
+[Unit]
+Description=Refresh the Alvarium login screen's wallpaper and colors
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/alvarium/scripts/sync-login-theme

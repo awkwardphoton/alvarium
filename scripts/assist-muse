@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Ask Muse instead of the local model, through the Alvarium Muse gadget.
+
+    assist-muse [--socket PATH] --request JSON
+    assist-muse [--socket PATH] --status     {"connected": true, "name": "Marisol"}
+
+Takes the same request as scripts/assist-request and prints the same events
+({"event": "model"|"text"|"done"|"error", ...}), so AssistService can use
+either. Muse keeps its own history and takes no system prompt, so only the
+newest user turn goes, with its first image; "chat" in the request names the
+Muse side chat it belongs to (one per Alvarium chat), and without it the message
+goes to Muse's main chat. The answer arrives whole, once Muse has finished.
+
+Needs scripts/muse-gadget running (the alvarium-muse user unit) and paired.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import socket
+import sys
+import uuid
+from pathlib import Path
+
+MAX_IMAGE = 2 * 1024 * 1024
+WAIT_S = 180
+
+
+def emit(event: str, **fields) -> None:
+    print(json.dumps({"event": event, **fields}), flush=True)
+
+
+def default_socket() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "alvarium-muse.sock"
+
+
+# Muse names side chats by UUID: each Alvarium chat id maps to the same one.
+ALVARIUM_CHATS = uuid.UUID("5d3c1b6e-8f0a-4a52-9c7e-3b2f6d1a9e40")
+
+
+# The Assistant's chat id for your main Muse chat (Assistant.museAppChat).
+MAIN_CHAT = "muse-app"
+
+
+def side_chat(chat: object) -> str | None:
+    """The Muse side chat for an Alvarium chat id. The Assistant's "Muse app"
+    chat is your main Muse chat itself, so it has none."""
+    if not isinstance(chat, str) or not chat.strip() or chat.strip() == MAIN_CHAT:
+        return None
+    return str(uuid.uuid5(ALVARIUM_CHATS, chat.strip()))
+
+
+def image_part(path: str) -> dict:
+    """An image for Muse: PNG or JPEG under 2 MiB, shrunk and re-encoded as JPEG if bigger."""
+    data = Path(path).read_bytes()
+    mime = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg" if data[:3] == b"\xff\xd8\xff" else ""
+    if not mime or len(data) > MAX_IMAGE:
+        from PIL import Image
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        for side in (2560, 1920, 1280, 960):
+            image.thumbnail((side, side))
+            out = io.BytesIO()
+            image.save(out, "JPEG", quality=85)
+            if out.tell() <= MAX_IMAGE:
+                break
+        data, mime = out.getvalue(), "image/jpeg"
+    return {"mime_type": mime, "data_base64": base64.b64encode(data).decode(), "filename": Path(path).name}
+
+
+def message_for(request: dict) -> tuple[str, list[str]]:
+    """The newest user turn's text and images."""
+    turns = [turn for turn in request.get("messages") or [] if turn.get("role") == "user"]
+    if request.get("prompt"):
+        return str(request["prompt"]), []
+    if not turns:
+        return "", []
+    last = turns[-1]
+    return str(last.get("content") or ""), [path for path in last.get("images") or [] if path]
+
+
+def ask(path: Path, payload: dict, timeout: float) -> dict:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(timeout)
+        client.connect(str(path))
+        client.sendall(json.dumps(payload).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data or b"{}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--socket", default="")
+    parser.add_argument("--request")
+    parser.add_argument("--status", action="store_true", help="say whether Muse is connected, and its name")
+    args = parser.parse_args()
+    path = Path(args.socket) if args.socket else default_socket()
+    if args.status:
+        try:
+            answer = ask(path, {"op": "muse_name"}, 5) if path.exists() else {}
+        except (OSError, ValueError):
+            answer = {}
+        print(json.dumps({"connected": bool(answer.get("ok")), "name": answer.get("muse_name") or ""}))
+        return 0
+    if not args.request:
+        parser.error("--request is required")
+    try:
+        request = json.loads(args.request)
+        text, images = message_for(request)
+        if not text.strip() and not images:
+            raise RuntimeError("There's nothing to send.")
+        if not path.exists():
+            raise RuntimeError("Muse isn't connected. Set it up with scripts/muse-gadget, then: systemctl --user start alvarium-muse")
+        try:
+            name = ask(path, {"op": "muse_name"}, 5)
+        except OSError:
+            raise RuntimeError("Muse isn't connected. Start it with: systemctl --user start alvarium-muse")
+        if not name.get("ok"):
+            raise RuntimeError("Muse isn't connected: " + str(name.get("error") or "no session"))
+        emit("model", model=name.get("muse_name") or "Muse")
+        payload = {"message": text.strip() or "What's in this image?", "wait": WAIT_S}
+        chat = side_chat(request.get("chat"))
+        if chat:
+            payload["session_id"] = chat
+        if images:
+            payload["image"] = image_part(images[0])
+        answer = ask(path, payload, WAIT_S + 15)
+        if not answer.get("ok"):
+            raise RuntimeError(str(answer.get("error") or "Muse refused the message"))
+        reply = answer.get("reply")
+        if reply is None:
+            raise RuntimeError("Muse didn't answer (" + str(answer.get("detail") or "no reply") + ")")
+        if reply.strip():
+            emit("text", text=reply)
+        emit("done", reason="length" if answer.get("partial") else "stop")
+    except Exception as error:  # noqa: BLE001 - every failure is reported to the shell
+        emit("error", message=str(error) or type(error).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

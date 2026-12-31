@@ -1,0 +1,22 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const source=fs.readFileSync(path.join(__dirname, '../../NotificationCenter.qml'),'utf8');
+const start=source.indexOf('{',source.indexOf('function clearAll()'));
+let depth=1,end=start+1;
+for(;depth;end++){if(source[end]==='{')depth++;if(source[end]==='}')depth--;}
+const clear='(function(){'+source.slice(start+1,end-1)+'})()';
+const context=vm.createContext({notifications:[], dismissed:[]});
+vm.runInContext(clear,context);
+assert.equal(context.dismissed.length,0);
+context.notifications=[1,2,3].map(id=>({id,dismiss(){context.dismissed.push(id);context.notifications=context.notifications.filter(n=>n.id!==id);}}));
+vm.runInContext(clear,context);
+assert.deepEqual(context.dismissed,[1,2,3]);
+assert.equal(context.notifications.length,0);
+context.dismissed=[];
+context.notifications=[1,2,3].map(id=>({id,dismiss(){context.dismissed.push(id);context.notifications=context.notifications.filter(n=>n.id!==id && !(id===1 && n.id===2));}}));
+vm.runInContext(clear,context);
+assert.deepEqual(context.dismissed,[1,3]);
+assert.equal(context.notifications.length,0);
+console.log('Clear all tests passed.');

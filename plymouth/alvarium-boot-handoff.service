@@ -1,0 +1,15 @@
+[Unit]
+Description=Hand the Alvarium boot splash over to the greeter
+After=plymouth-start.service systemd-user-sessions.service
+Before=plymouth-quit.service display-manager.service sddm.service greetd.service
+ConditionPathExists=/run/plymouth/pid
+# Only the Alvarium splash entry boots with "splash".
+ConditionKernelCommandLine=splash
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/alvarium/alvarium-boot-handoff
+TimeoutSec=5
+
+[Install]
+WantedBy=multi-user.target

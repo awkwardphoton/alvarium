@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Runs the installer test against a throwaway prefix, in a Wayland session.
+# INSTALLER_CAPTURE=<dir> saves a screenshot of each page.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.installer-runtime-XXXXXX.qml")"
+work="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$work"' EXIT
+cp "$root/scripts/tests/installer-runtime.qml" "$test_file"
+python3 - "$work/photo.png" <<'PY'
+import sys
+from PIL import Image
+Image.new('RGB', (640, 400), (230, 120, 40)).save(sys.argv[1])
+PY
+# Fails "second" until it is run with --skip, as Try again does.
+cat >"$work/fake-backend" <<'FAKE'
+#!/usr/bin/env bash
+# (only "run" is used; the check came from the real backend)
+echo '{"type":"plan","tasks":[{"id":"first","title":"First","root":false},{"id":"second","title":"Second","root":true}]}'
+if [[ "$*" != *--skip* ]]; then echo '{"type":"task","id":"first","state":"running"}'; echo '{"type":"task","id":"first","state":"done"}'; fi
+echo '{"type":"task","id":"second","state":"running"}'
+if [[ "$*" == *--skip*first* ]]; then echo '{"type":"task","id":"second","state":"done"}'; echo '{"type":"finished","ok":true,"message":"ok"}'; exit 0; fi
+echo '{"type":"log","id":"second","text":"boom"}'; echo '{"type":"task","id":"second","state":"failed"}'
+echo '{"type":"finished","ok":false,"message":"second broke"}'; exit 1
+FAKE
+chmod +x "$work/fake-backend"
+output="$(QML_XHR_ALLOW_FILE_READ=1 ALVARIUM_INSTALLER_PREFIX="$work/prefix" INSTALLER_PHOTO="$work/photo.png" \
+    INSTALLER_FAKE_BACKEND="$work/fake-backend" timeout 120 quickshell -p "$test_file" 2>&1 || true)"
+if ! grep -q INSTALLER_RUNTIME_PASS <<<"$output"; then
+    grep -E "INSTALLER|FAIL|Actual|Expected|Loc:|ERROR|caused by|qml:|WARN.*installer" <<<"$output" >&2 || true
+    echo "installer runtime: FAIL" >&2
+    exit 1
+fi
+grep -E "WARN.*installer" <<<"$output" >&2 || true
+echo "installer runtime: PASS"

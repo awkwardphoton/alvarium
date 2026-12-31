@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run one QML runtime test: run-runtime <name> [timeout seconds] [--wayland]
+# <name> is scripts/tests/<name>.qml. The test passes only when it prints a
+# *_PASS marker and nothing failed; on failure it shows the failing lines.
+set -euo pipefail
+name="${1:?usage: run-runtime <name> [timeout] [--wayland]}"
+limit="${2:-20}"
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+source_file="$root/scripts/tests/$name.qml"
+[[ -f "$source_file" ]] || { echo "$name: no such test $source_file" >&2; exit 2; }
+# Tests import shell modules relative to the Alvarium root, so run a copy there.
+test_file="$(mktemp "$root/.$name-XXXXXX.qml")"
+runtime_dir="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$runtime_dir"' EXIT
+cp "$source_file" "$test_file"
+if [[ "${3:-}" == --wayland ]]; then
+    env=(QT_QPA_PLATFORM=wayland)
+else
+    env=(XDG_RUNTIME_DIR="$runtime_dir" QT_QPA_PLATFORM=offscreen)
+fi
+# Clicking through a test shouldn't click out loud.
+env+=(ALVARIUM_QUIET=1)
+# The assistant's chats and memory stay out of reach: a test's state file is
+# its own, even if it loads the assistant before it can point it elsewhere.
+env+=(ALVARIUM_ASSISTANT_STATE="$runtime_dir/assistant.json")
+# Nor does a test read your Muse chat or post its notifications.
+env+=(ALVARIUM_MUSE_OFFLINE=1)
+output="$(env "${env[@]}" timeout -k 2 "$limit" quickshell -p "$test_file" 2>&1)" || true
+if grep -qE '[A-Z_]+_PASS' <<<"$output" && ! grep -qE '_FAIL|FAIL!|Failed to load configuration' <<<"$output"; then
+    echo "$name: PASS"
+    exit 0
+fi
+grep -E '_FAIL|FAIL!|ERROR|caused by|Actual|Expected' <<<"$output" | sed 's/\x1b\[[0-9;]*m//g' >&2 || true
+# A failure's stack names lines of the temporary copy; show them from the test.
+grep -v 'expression for' <<<"$output" | grep -oE "$(basename "$test_file"):[0-9]+" | cut -d: -f2 | sort -nu | while read -r line; do
+    printf '  %s:%s: %s\n' "scripts/tests/$name.qml" "$line" "$(sed -n "${line}p" "$source_file" | sed 's/^ *//' | cut -c1-200)" >&2
+done || true
+grep -qE '[A-Z_]+_PASS|_FAIL' <<<"$output" || echo "  (no PASS marker; timed out after ${limit}s or did not load)" >&2
+echo "$name: FAIL" >&2
+exit 1

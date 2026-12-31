@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alvarium.local/design-system/sound.schema.json",
+  "title": "Alvarium sound tokens",
+  "description": "The sound section of design-system/tokens.json: one key, a few timbres, envelopes, staggers, a shared room and levels, and the sounds as recipes of those. scripts/alvarium-sounds builds each sound from them.",
+  "type": "object",
+  "required": [
+    "format",
+    "tuning",
+    "scale",
+    "timbres",
+    "envelopes",
+    "stagger",
+    "space",
+    "levels",
+    "maxLengthMs",
+    "sounds"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "format": {
+      "description": "How sounds are written.",
+      "type": "object",
+      "required": [
+        "sampleRate",
+        "channels",
+        "tailMs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "sampleRate": {
+          "enum": [
+            44100,
+            48000
+          ]
+        },
+        "channels": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "tailMs": {
+          "description": "The fade at the very end, so nothing clicks off.",
+          "type": "number",
+          "minimum": 5,
+          "maximum": 200
+        }
+      }
+    },
+    "tuning": {
+      "type": "object",
+      "required": [
+        "a4"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "a4": {
+          "description": "Concert pitch in hertz.",
+          "type": "number",
+          "minimum": 415,
+          "maximum": 466
+        }
+      }
+    },
+    "scale": {
+      "description": "The key every note must belong to, and the range it may span.",
+      "type": "object",
+      "required": [
+        "root",
+        "mode",
+        "lowest",
+        "highest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "pattern": "^[A-G][#b]?$"
+        },
+        "mode": {
+          "enum": [
+            "major",
+            "minor",
+            "majorPentatonic",
+            "minorPentatonic"
+          ]
+        },
+        "lowest": {
+          "$ref": "#/$defs/note"
+        },
+        "highest": {
+          "$ref": "#/$defs/note"
+        }
+      }
+    },
+    "timbres": {
+      "description": "Instruments, each a set of partials over the note.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/timbre"
+      }
+    },
+    "envelopes": {
+      "description": "How a note rises and fades.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/envelope"
+      }
+    },
+    "stagger": {
+      "description": "Gaps between a sound's notes, in milliseconds.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 400
+      }
+    },
+    "space": {
+      "description": "The one small room every sound shares.",
+      "type": "object",
+      "required": [
+        "mix",
+        "decayMs",
+        "preDelayMs",
+        "tone"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mix": {
+          "description": "How much of the room is heard.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.6
+        },
+        "decayMs": {
+          "description": "How long the room rings, to -60 dB.",
+          "type": "number",
+          "minimum": 50,
+          "maximum": 2000
+        },
+        "preDelayMs": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 80
+        },
+        "tone": {
+          "description": "How dark the room is, from bright (0) to muffled.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.95
+        }
+      }
+    },
+    "levels": {
+      "description": "Peak level of each priority, in dBFS.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "type": "number",
+        "minimum": -40,
+        "maximum": 0
+      }
+    },
+    "maxLengthMs": {
+      "description": "No sound may last longer.",
+      "type": "number",
+      "minimum": 100,
+      "maximum": 5000
+    },
+    "sounds": {
+      "description": "The sounds, by file name.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/soundName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/sound"
+      }
+    }
+  },
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][A-Za-z0-9]*$"
+    },
+    "soundName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+    },
+    "note": {
+      "description": "A note name and octave, such as C5 or F#4.",
+      "type": "string",
+      "pattern": "^[A-G][#b]?[0-9]$"
+    },
+    "timbre": {
+      "type": "object",
+      "required": [
+        "partials",
+        "upperDamping",
+        "strike"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "partials": {
+          "description": "Each partial as [ratio to the note, gain].",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number",
+                "minimum": 0.25,
+                "maximum": 24
+              },
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            ],
+            "items": false,
+            "minItems": 2
+          }
+        },
+        "upperDamping": {
+          "description": "How much sooner higher partials fade: their decay divides by ratio to this power.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "strike": {
+          "description": "Loudness of the noisy attack.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.4
+        },
+        "sub": {
+          "description": "A sine below the note for warmth.",
+          "type": "object",
+          "required": [
+            "ratio",
+            "gain",
+            "attackMs"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "ratio": {
+              "enum": [
+                0.25,
+                0.5
+              ]
+            },
+            "gain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.6
+            },
+            "attackMs": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 200
+            }
+          }
+        }
+      }
+    },
+    "envelope": {
+      "type": "object",
+      "required": [
+        "attackMs",
+        "decayMs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "attackMs": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "decayMs": {
+          "description": "Time to fade to -60 dB.",
+          "type": "number",
+          "minimum": 20,
+          "maximum": 2000
+        }
+      }
+    },
+    "sound": {
+      "type": "object",
+      "required": [
+        "description",
+        "timbre",
+        "envelope",
+        "notes",
+        "stagger",
+        "level"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "description": "What the sound is for.",
+          "type": "string"
+        },
+        "timbre": {
+          "$ref": "#/$defs/name"
+        },
+        "envelope": {
+          "$ref": "#/$defs/name"
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/note"
+          }
+        },
+        "stagger": {
+          "$ref": "#/$defs/name"
+        },
+        "level": {
+          "$ref": "#/$defs/name"
+        }
+      }
+    }
+  }
+}

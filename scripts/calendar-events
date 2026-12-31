@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Print the coming calendar events from .ics files as one JSON object for CalendarEvents.qml."""
+import argparse
+import datetime
+import itertools
+import json
+import importlib.machinery
+import os
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dateutil import rrule as dateutil_rrule
+
+DAYS = 30
+LIMIT = 20
+# Expanding a repeating event stops after this many occurrences in the window.
+MAX_OCCURRENCES = 1000
+
+
+def default_folder():
+    data = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share')))
+    return data / 'alvarium' / 'calendar'
+
+
+def unfold(text):
+    """Content lines with RFC 5545 folding undone."""
+    lines = []
+    for raw in text.replace('\r\n', '\n').split('\n'):
+        if raw[:1] in (' ', '\t') and lines:
+            lines[-1] += raw[1:]
+        elif raw:
+            lines.append(raw)
+    return lines
+
+
+def split_line(line):
+    """Name, parameters and value of one content line."""
+    head, _, value = line.partition(':')
+    name, *parts = head.split(';')
+    parameters = {}
+    for part in parts:
+        key, _, setting = part.partition('=')
+        parameters[key.upper()] = setting.strip('"')
+    return name.upper(), parameters, value
+
+
+def unescape(value):
+    return (value.replace('\\n', '\n').replace('\\N', '\n').replace('\\,', ',')
+            .replace('\\;', ';').replace('\\\\', '\\'))
+
+
+def parse_time(value, parameters, zone):
+    """A date for all-day values, else an aware datetime (floating times use the local zone)."""
+    value = value.strip()
+    if parameters.get('VALUE') == 'DATE' or len(value) == 8:
+        return datetime.datetime.strptime(value, '%Y%m%d').date()
+    if value.endswith('Z'):
+        return datetime.datetime.strptime(value, '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc)
+    moment = datetime.datetime.strptime(value, '%Y%m%dT%H%M%S')
+    try:
+        tz = ZoneInfo(parameters['TZID']) if 'TZID' in parameters else zone
+    except (ValueError, LookupError):
+        tz = zone
+    return moment.replace(tzinfo=tz)
+
+
+def events(text, zone):
+    """Each VEVENT as a dict of its first properties, keeping parameters."""
+    found, current, depth = [], None, 0
+    for line in unfold(text):
+        name, parameters, value = split_line(line)
+        if name == 'BEGIN':
+            if value.upper() == 'VEVENT':
+                current = {}
+            elif current is not None:
+                depth += 1  # Skip alarms and other nested components.
+        elif name == 'END':
+            if current is not None and depth:
+                depth -= 1
+            elif current is not None and value.upper() == 'VEVENT':
+                found.append(current)
+                current = None
+        elif current is not None and not depth and name == 'EXDATE':
+            current.setdefault('EXDATE', []).append((parameters, value))
+        elif current is not None and not depth and name not in current:
+            current[name] = (parameters, value)
+    return found
+
+
+def frame(moment, zone, timed):
+    """`moment` in the frame a rule runs in: aware datetimes for timed events, naive ones for all-day events."""
+    if not isinstance(moment, datetime.datetime):
+        moment = datetime.datetime.combine(moment, datetime.time(), zone)
+    elif moment.tzinfo is None:
+        moment = moment.replace(tzinfo=zone)
+    return moment if timed else moment.astimezone(zone).replace(tzinfo=None)
+
+
+def occurrences(start, rule, until_window, since=None, zone=None):
+    """Start times of an event from `since` (default: the first) up to `until_window`, following its RRULE.
+    All-day events give dates; timed ones keep their wall-clock time across daylight saving."""
+    timed = isinstance(start, datetime.datetime)
+    zone = zone or (start.tzinfo if timed else None) or datetime.timezone.utc
+    if not rule:
+        begins = to_local(start, zone)
+        if (since is None or begins >= since) and begins <= until_window:
+            yield start
+        return
+    parts = [part for part in rule.split(';') if part and not part.upper().startswith('UNTIL=')]
+    until_text = next((part[6:] for part in rule.split(';') if part.upper().startswith('UNTIL=')), '')
+    try:
+        expanded = dateutil_rrule.rrulestr('RRULE:' + ';'.join(parts), dtstart=frame(start, zone, timed))
+        if until_text:
+            until = parse_time(until_text, {}, datetime.timezone.utc)
+            if not isinstance(until, datetime.datetime):  # A date UNTIL includes that whole day.
+                until = datetime.datetime.combine(until, datetime.time.max, zone)
+            expanded = expanded.replace(until=frame(until, zone, timed))
+    except (ValueError, TypeError, KeyError):
+        yield from occurrences(start, '', until_window, since, zone)
+        return
+    window = frame(until_window, zone, timed)
+    moments = expanded.xafter(frame(since, zone, timed), inc=True) if since is not None else iter(expanded)
+    for moment in itertools.islice(moments, MAX_OCCURRENCES):
+        if moment > window:
+            return
+        yield moment if timed else moment.date()
+
+
+def comparable(moment):
+    """A UTC datetime for dates and datetimes alike, so they sort together."""
+    if isinstance(moment, datetime.datetime):
+        return moment.astimezone(datetime.timezone.utc)
+    return datetime.datetime.combine(moment, datetime.time(), datetime.timezone.utc)
+
+
+def to_local(moment, zone):
+    """Local midnight for a date, else the datetime in the local zone."""
+    if isinstance(moment, datetime.datetime):
+        return moment.astimezone(zone)
+    return datetime.datetime.combine(moment, datetime.time(), zone)
+
+
+def moment_set(entries, zone):
+    """Comparable instants of EXDATE or RECURRENCE-ID values, each line possibly a comma list."""
+    found = set()
+    for parameters, value in entries:
+        for part in value.split(','):
+            try:
+                found.add(comparable(parse_time(part, parameters, zone)))
+            except ValueError:
+                continue
+    return found
+
+
+def expand(texts, zone, until, since=None):
+    """Every occurrence covering `since` onward and starting up to `until`, as (event dict, local start, length).
+    Excluded dates, moved or cancelled instances (RECURRENCE-ID) and cancelled events are left out."""
+    for source, text in texts:
+        found = events(text, zone)
+        moved = {}  # UID -> instants of the master's occurrences that another VEVENT replaces.
+        for event in found:
+            if 'RECURRENCE-ID' in event:
+                moved.setdefault(event.get('UID', ({}, ''))[1], set()).update(moment_set([event['RECURRENCE-ID']], zone))
+        for event in found:
+            if 'DTSTART' not in event or event.get('STATUS', ({}, ''))[1].upper() == 'CANCELLED':
+                continue
+            try:
+                start = parse_time(event['DTSTART'][1], event['DTSTART'][0], zone)
+                end = parse_time(event['DTEND'][1], event['DTEND'][0], zone) if 'DTEND' in event else None
+            except ValueError:
+                continue
+            all_day = not isinstance(start, datetime.datetime)
+            if end is None:
+                length = datetime.timedelta(days=1) if all_day else datetime.timedelta(0)
+            else:
+                length = comparable(end) - comparable(start)
+            details = {'title': unescape(event.get('SUMMARY', ({}, ''))[1]) or 'Untitled event',
+                       'location': unescape(event.get('LOCATION', ({}, ''))[1]), 'allDay': all_day, 'source': source}
+            override = 'RECURRENCE-ID' in event
+            skipped = set() if override else \
+                moment_set(event.get('EXDATE', []), zone) | moved.get(event.get('UID', ({}, ''))[1], set())
+            rule = '' if override else event.get('RRULE', ({}, ''))[1]
+            for moment in occurrences(start, rule, until, None if since is None else since - length, zone):
+                if comparable(moment) in skipped:
+                    continue
+                begins = to_local(moment, zone)
+                if begins <= until:
+                    yield details, begins, length
+
+
+def upcoming(texts, now, zone, days=DAYS, limit=LIMIT):
+    """Events in progress or starting within `days`, soonest first."""
+    found = []
+    for details, begins, length in expand(texts, zone, now + datetime.timedelta(days=days), now):
+        ends = begins + length
+        if ends <= now and not (length == datetime.timedelta(0) and begins >= now):
+            continue
+        found.append(dict(details, start=int(begins.timestamp() * 1000), end=int(ends.timestamp() * 1000)))
+    found.sort(key=lambda item: (item['start'], item['title']))
+    return found[:limit]
+
+
+# Days an event spans are counted up to this many, so a long one doesn't flood the grid.
+MAX_SPAN_DAYS = 62
+
+
+def day_counts(texts, zone, first, last):
+    """Events on each local date from `first` to `last` inclusive, as {"YYYY-MM-DD": count}.
+    An event counts on every day it covers; one that ends at midnight stops the day before."""
+    until = datetime.datetime.combine(last, datetime.time.max, zone)
+    counts = {}
+    for _details, begins, length in expand(texts, zone, until, datetime.datetime.combine(first, datetime.time(), zone)):
+        ends = begins + length
+        final = (ends - datetime.timedelta(microseconds=1)).date() if length else begins.date()
+        day = begins.date()
+        for _ in range(MAX_SPAN_DAYS):
+            if day > final or day > last:
+                break
+            if day >= first:
+                counts[day.isoformat()] = counts.get(day.isoformat(), 0) + 1
+            day += datetime.timedelta(days=1)
+    return counts
+
+
+def sync_google(folder, max_age):
+    """The Google feed status from scripts/calendar-sync; a failure there never hides local events."""
+    try:
+        sync = importlib.machinery.SourceFileLoader(
+            'alvarium_calendar_sync', str(Path(__file__).resolve().parent / 'calendar-sync')).load_module()
+        return sync.sync(folder, sync.secret_feeds(), sync.state_file(), max_age)
+    except Exception as error:  # noqa: BLE001 - report and carry on with the cached files.
+        return {'feeds': 0, 'ok': False, 'error': 'Calendar sync failed: %s' % type(error).__name__, 'synced': 0}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--folder', default=str(default_folder()), help='Folder of .ics files')
+    parser.add_argument('--days', type=int, default=DAYS)
+    parser.add_argument('--sync-max-age', type=float, default=None,
+                        help='First download the Google calendars, unless the last try is newer (seconds)')
+    args = parser.parse_args()
+    folder = Path(args.folder).expanduser()
+    google = None
+    if args.sync_max_age is not None:
+        google = sync_google(folder, args.sync_max_age)
+    zone = datetime.datetime.now().astimezone().tzinfo
+    now = datetime.datetime.now(zone)
+    texts = []
+    for path in sorted(folder.glob('*.ics')):
+        try:
+            texts.append((path.stem, path.read_text(errors='replace')))
+        except OSError:
+            continue
+    # Day counts cover the month before this one to a year ahead, for the calendar card.
+    first = (now.date().replace(day=1) - datetime.timedelta(days=1)).replace(day=1)
+    last = now.date() + datetime.timedelta(days=366)
+    print(json.dumps({'ok': True, 'folder': str(folder), 'calendars': len(texts),
+                      'events': upcoming(texts, now, zone, args.days),
+                      'days': day_counts(texts, zone, first, last),
+                      **({'google': google} if google is not None else {})}))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

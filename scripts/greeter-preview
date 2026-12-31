@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+stage=$(mktemp -d /tmp/alvarium-greeter-preview-XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+"$root/scripts/export-greeter" "$stage/bundle" >/dev/null
+quickshell -p "$stage/bundle/greeter-preview.qml"

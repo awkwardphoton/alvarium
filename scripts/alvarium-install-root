@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""The root half of the Alvarium installer, run by scripts/alvarium-install through
+pkexec so the whole batch costs one administrator password.
+
+  pkexec alvarium-install-root PLAN_JSON [--skip ID,...]
+  alvarium-install-root PLAN_JSON --dry-run     (no root needed; changes nothing)
+
+PLAN_JSON: {"packages": [...], "system": bool, "children": [...],
+            "login": "none" | "sddm" | "greeter", "loginSync": bool,
+            "account": null | {"name": str, "image": png path}}
+
+It only acts for the account that ran pkexec (PKEXEC_UID, or SUDO_UID), only installs
+packages from the list in scripts/alvarium_install.py, and reuses the existing
+installers (install-alvarium-system, install-sddm, install-greeter) for the
+system parts. Progress goes to stdout as JSON lines.
+"""
+import argparse
+import configparser
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from alvarium_install import (LOGIN_CHOICES, PACKAGE_NAMES, USER_NAME, emit, fail, log,
+                           valid_display_name)
+
+ROOT = Path(__file__).resolve().parent.parent
+ACCOUNTS_SERVICE = Path('/var/lib/AccountsService')
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+class Root:
+    def __init__(self, task, user, dry_run):
+        self.task, self.user, self.dry_run = task, user, dry_run
+
+    def log(self, text):
+        log(self.task, text)
+
+    def run(self, command, env=None):
+        self.log('# ' + ' '.join(str(part) for part in command))
+        if self.dry_run:
+            return
+        process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True, env={**os.environ, **(env or {})})
+        for line in process.stdout:
+            self.log(line.rstrip('\n'))
+        if process.wait():
+            raise RuntimeError(f'{Path(str(command[0])).name} exited with {process.returncode}')
+
+    def install(self, path, data, mode):
+        self.log(f'# write {path} ({mode:o})')
+        if self.dry_run:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(data)
+            os.chmod(temporary, mode)
+            os.chown(temporary, 0, 0)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def packages(job, plan):
+    job.run(['pacman', '-S', '--needed', '--noconfirm', *plan['packages']])
+
+
+def system(job, plan):
+    children = [argument for child in plan['children'] for argument in ('--child', child)]
+    # install-alvarium-system records whoever ran sudo as a grown-up.
+    job.run([ROOT / 'scripts/install-alvarium-system', *children], env={'SUDO_USER': job.user})
+
+
+def login(job, plan):
+    job.run([ROOT / 'scripts' / ('install-sddm' if plan['login'] == 'sddm' else 'install-greeter')])
+
+
+def login_sync_system(job, plan):
+    # The system half of scripts/install-login-sync.
+    rule = (f'# Lets the Alvarium shell refresh the login screen wallpaper and colors.\n'
+            f'{job.user} ALL=(root) NOPASSWD: /usr/local/libexec/alvarium-sddm-sync ""\n')
+    if not job.dry_run:
+        with tempfile.NamedTemporaryFile('w', suffix='.sudoers') as check:
+            check.write(rule)
+            check.flush()
+            job.run(['visudo', '-cqf', check.name])
+    job.install(Path('/usr/local/libexec/alvarium-sddm-sync'), (ROOT / 'sddm/alvarium-sddm-sync').read_bytes(), 0o755)
+    job.install(Path('/etc/sudoers.d/alvarium-sddm-sync'), rule.encode(), 0o440)
+
+
+def read_photo(path, uid):
+    """The prepared PNG, read without following links and only if it is yours."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > 16 * 1024 * 1024:
+            raise ValueError('The profile photo must be your own regular file under 16 MB')
+        data = stream.read()
+    if not data.startswith(PNG_MAGIC):
+        raise ValueError('The profile photo must be a PNG')
+    return data
+
+
+def account(job, plan, uid):
+    details = plan['account']
+    if details.get('image'):
+        photo = read_photo(details['image'], uid)
+        icon = ACCOUNTS_SERVICE / 'icons' / job.user
+        job.install(icon, photo, 0o644)
+        # The AccountsService record login screens read the picture from.
+        record = ACCOUNTS_SERVICE / 'users' / job.user
+        config = configparser.ConfigParser(interpolation=None)
+        config.optionxform = str
+        if record.is_file():
+            config.read(record)
+        if not config.has_section('User'):
+            config.add_section('User')
+        config.set('User', 'Icon', str(icon))
+        lines = []
+        for section in config.sections():
+            lines.append(f'[{section}]')
+            lines += [f'{key}={value}' for key, value in config.items(section)]
+            lines.append('')
+        job.install(record, '\n'.join(lines).encode(), 0o600)
+    if details.get('name'):
+        job.run(['usermod', '--comment', details['name'], job.user])
+
+
+def validate(plan):
+    if not isinstance(plan, dict):
+        raise ValueError('The plan must be an object')
+    if not set(plan.get('packages', [])) <= PACKAGE_NAMES:
+        raise ValueError('Unknown package')
+    if plan.get('login', 'none') not in LOGIN_CHOICES:
+        raise ValueError('Unknown login screen choice')
+    for child in plan.get('children', []):
+        if not (isinstance(child, str) and USER_NAME.match(child)):
+            raise ValueError(f'Bad account name: {child!r}')
+        pwd.getpwnam(child)
+    details = plan.get('account')
+    if details is not None:
+        if details.get('name') and not valid_display_name(details['name']):
+            raise ValueError('Names cannot contain : , = or \\')
+        if details.get('image') and not os.path.isabs(details['image']):
+            raise ValueError('The profile photo path must be absolute')
+    return plan
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('plan')
+    parser.add_argument('--skip', default='')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    if os.geteuid() != 0 and not args.dry_run:
+        fail('Run through pkexec (scripts/alvarium-install does this).')
+    # pkexec normally; sudo when the Alvarium install ISO runs this in arch-chroot.
+    uid = int(os.environ.get('PKEXEC_UID') or os.environ.get('SUDO_UID') or os.getuid())
+    user = pwd.getpwuid(uid).pw_name
+    if uid == 0 or not USER_NAME.match(user):
+        fail('Run the installer as your own account, not root.')
+    try:
+        plan = validate(json.loads(args.plan))
+    except (ValueError, KeyError) as error:
+        fail(f'Invalid plan: {error}')
+    tasks = []
+    if plan.get('packages'):
+        tasks.append(('packages', packages))
+    if plan.get('system'):
+        tasks.append(('system', system))
+    if plan.get('login', 'none') != 'none':
+        tasks.append(('login', login))
+    if plan.get('loginSync'):
+        tasks.append(('login-sync-system', login_sync_system))
+    if plan.get('account'):
+        tasks.append(('account', lambda job, plan: account(job, plan, uid)))
+    skip = set(args.skip.split(','))
+    for task, action in tasks:
+        if task in skip:
+            continue
+        emit('task', id=task, state='running')
+        try:
+            action(Root(task, user, args.dry_run), plan)
+        except Exception as error:  # noqa: BLE001 - reported to the window
+            log(task, str(error))
+            emit('task', id=task, state='failed')
+            fail(str(error))
+        emit('task', id=task, state='done')
+    emit('finished', ok=True, message='')
+
+
+if __name__ == '__main__':
+    main()

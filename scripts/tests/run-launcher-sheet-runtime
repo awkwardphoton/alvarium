@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file=$(mktemp "$root/.launcher-sheet-XXXXXX.qml")
+runtime_dir=$(mktemp -d)
+log=$(mktemp)
+trap 'rm -f "$test_file" "$log"; rm -rf "$runtime_dir"' EXIT
+cp "$root/scripts/tests/launcher-sheet-runtime.qml" "$test_file"
+XDG_RUNTIME_DIR="$runtime_dir" QT_QPA_PLATFORM=offscreen timeout -k 2 30 quickshell -p "$test_file" > "$log" 2>&1 || { cat "$log"; exit 1; }
+cat "$log"
+rg -q LAUNCHER_SHEET_RUNTIME_PASS "$log"
+! rg -q 'FAIL!|Failed to load configuration' "$log"

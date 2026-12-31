@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Opens the Alvarium installer (installer.qml).
+#
+#   scripts/alvarium-installer              install for real
+#   scripts/alvarium-installer --dry-run    change nothing; every step says what it would do
+#   scripts/alvarium-installer --prefix DIR write your files under DIR, and only
+#                                        describe system changes
+#
+# The window needs Quickshell, Python and polkit, so if any is missing it
+# installs them first with sudo pacman, in this terminal.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+dry_run=0
+prefix=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) dry_run=1; shift ;;
+        --prefix) prefix="$(realpath -m -- "${2:?--prefix needs a directory}")"; shift 2 ;;
+        -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+if (( EUID == 0 )); then
+    echo "Run the installer as yourself, not root; it asks for the password when needed." >&2
+    exit 1
+fi
+
+missing=()
+command -v quickshell >/dev/null || missing+=(quickshell qt6-svg qt6-5compat)
+command -v python3 >/dev/null || missing+=(python)
+command -v pkexec >/dev/null || missing+=(polkit)
+if (( ${#missing[@]} )); then
+    if ! command -v pacman >/dev/null; then
+        echo "Install these first: ${missing[*]}" >&2
+        exit 1
+    fi
+    if (( dry_run )) || [[ -n "$prefix" ]]; then
+        echo "Test mode, but the installer window needs: ${missing[*]}" >&2
+        exit 1
+    fi
+    echo "The installer needs ${missing[*]} first."
+    sudo pacman -S --needed "${missing[@]}"
+fi
+
+[[ -z "$prefix" ]] || mkdir -p -- "$prefix"
+log="${XDG_STATE_HOME:-$HOME/.local/state}/alvarium"
+mkdir -p -- "$log"
+echo "Opening the Alvarium installer. Log: $log/installer.log"
+ALVARIUM_INSTALLER_DRY_RUN="$dry_run" ALVARIUM_INSTALLER_PREFIX="$prefix" \
+    quickshell -p "$root/installer.qml" 2>&1 | tee "$log/installer.log"

@@ -1,0 +1,40 @@
+# Python environments and bytecode
+.venv
+.venv-*
+__pycache__/
+*.pyc
+
+# Runtime state and caches
+/.cache/
+/settings.json
+
+# Large test media (Big Buck Bunny clip)
+/assets/video
+
+# Build outputs and dependencies
+build
+node_modules
+
+# Written from the palette by scripts/gtk-theme and scripts/kitty-theme whenever the colors change.
+/integrations/gtk/active.json
+/integrations/gtk/themes/
+/integrations/kitty/colors.conf
+
+# Google Pixel fonts copied locally; see assets/fonts/clock/README.md
+assets/fonts/clock/*.ttf
+assets/fonts/clock/*.otf
+assets/fonts/weather/*.ttf
+
+# Kids Space choices made by a grown-up (name, allowed apps, folders)
+/kids-space.json
+
+# Jellyfin sign-in: the server, user and device ids for this machine (the token is in the keyring)
+/jellyfin-preferences.ini
+
+# Per-app choices written by the Files and Music apps (places, favourites)
+/files-preferences.ini
+/music-preferences.ini
+
+# Alvarium install ISO builds and test disks (scripts/build-iso, scripts/test-iso)
+/iso/out/
+/artifacts/

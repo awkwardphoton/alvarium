@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ ! -x "$config_dir/modules/music/.venv/bin/python" ]]; then
+    printf '%s\n' '{"ok":false,"error":"Run scripts/setup-music-metadata to install the metadata editor dependencies."}'
+    exit 0
+fi
+exec "$config_dir/modules/music/.venv/bin/python" "$config_dir/modules/music/metadata.py" "$@"

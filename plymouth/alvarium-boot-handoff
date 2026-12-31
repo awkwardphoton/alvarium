@@ -1,0 +1,14 @@
+#!/bin/bash
+# Stage 1 → stage 2 of the Alvarium boot. Runs as root just before Plymouth quits.
+# Asks the Alvarium splash to finish its morph cycle and round into the dot, waits
+# for that, then records the time so the greeter knows to start its boot intro
+# from the same frame (see modules/login/BootIntro.qml).
+set -u
+theme=/usr/share/plymouth/themes/alvarium
+[[ "$(plymouth-set-default-theme 2>/dev/null)" == alvarium ]] || exit 0
+plymouth --ping 2>/dev/null || exit 0
+plymouth update --status=alvarium-handoff || exit 0
+hold=$(<"$theme/handoff-seconds") || hold=0
+[[ "$hold" =~ ^[0-9]+(\.[0-9]+)?$ ]] || hold=0
+sleep "$hold"
+date +%s.%N > /run/alvarium-boot-handoff.tmp && mv /run/alvarium-boot-handoff.tmp /run/alvarium-boot-handoff

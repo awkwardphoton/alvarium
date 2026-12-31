@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Start an installed local AI service and open its browser interface."""
+import argparse
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+APPS = {
+    'koboldcpp': ('KoboldCpp', ['koboldcpp.service'],
+                  'http://127.0.0.1:5002/api/v1/model', 'http://127.0.0.1:5002/'),
+    'sillytavern': ('SillyTavern', ['koboldcpp.service', 'sillytavern.service'],
+                   'http://127.0.0.1:8000/', 'http://127.0.0.1:8000/'),
+}
+
+
+def launch(app):
+    title, services, ready_url, ui_url = APPS[app]
+    subprocess.run(['systemctl', '--user', 'start', *services], check=True, timeout=30)
+    # Contact only loopback; desktop proxy settings should not redirect readiness checks.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(ready_url, timeout=2) as response:
+                ready = response.status == 200
+            if ready:
+                subprocess.run(['xdg-open', ui_url], check=True, timeout=15)
+                return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        failed = subprocess.run(['systemctl', '--user', 'is-failed', '--quiet', *services],
+                                timeout=5)
+        if failed.returncode == 0:
+            raise RuntimeError('A service failed. Check journalctl --user -u ' + services[0])
+        time.sleep(1)
+    raise RuntimeError('Startup timed out. Check systemctl --user status ' + ' '.join(services))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('app', choices=APPS)
+    args = parser.parse_args()
+    try:
+        launch(args.app)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        message = str(error)
+        print(message, file=sys.stderr)
+        if shutil.which('notify-send'):
+            subprocess.run(['notify-send', '--urgency=critical', APPS[args.app][0] + ' could not open', message], check=False)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

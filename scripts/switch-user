@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Locks this session, then shows the login screen so someone else can sign in.
+# Coming back to this session means unlocking it. Needs SDDM, which switches
+# seats over D-Bus.
+set -euo pipefail
+shell_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+dry_run=false
+case "${1:-}" in
+    --dry-run) dry_run=true ;;
+    -h|--help) printf '%s\n' 'Usage: switch-user [--dry-run]' 'Locks this session and opens the login screen.'; exit 0 ;;
+    "") ;;
+    *) printf '%s\n' 'Usage: switch-user [--dry-run]' >&2; exit 2 ;;
+esac
+run() {
+    if $dry_run; then printf '%s\n' "$*"; else "$@"; fi
+}
+run "$shell_root/scripts/lock-screen"
+# Let the lock screen cover the session before the seat switches away.
+$dry_run || sleep 0.5
+run busctl --system call org.freedesktop.DisplayManager /org/freedesktop/DisplayManager/Seat0 \
+    org.freedesktop.DisplayManager.Seat SwitchToGreeter

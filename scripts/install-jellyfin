@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p -- "$applications_dir"
+python3 - "$config_dir" "$applications_dir" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+target = Path(sys.argv[2]) / 'org.alvarium.Jellyfin.desktop'
+# Desktop Exec quoting is not shell quoting; escape its reserved characters.
+launcher = str(root / 'scripts' / 'jellyfin')
+quoted = launcher.replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
+target.write_text(f'''[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Alvarium Jellyfin
+GenericName=Media Client
+Comment=Browse and watch your Jellyfin library
+Exec="{quoted}"
+Icon=applications-multimedia
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+Keywords=jellyfin;movies;tv;shows;media;server;
+StartupNotify=true
+StartupWMClass=org.alvarium.Jellyfin
+''')
+print(target)
+PY
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$applications_dir"
+fi

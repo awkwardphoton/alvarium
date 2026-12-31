@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Alvarium's clipboard history: text and images copied recently, newest first.
+
+  clipboard-history watch      store each new copy until stopped (the shell runs this)
+  clipboard-history store      store what's on the clipboard now
+  clipboard-history list       print the history as JSON, pinned first
+  clipboard-history copy ID    put an entry back on the clipboard
+  clipboard-history pin ID     keep an entry however much is copied after it
+  clipboard-history unpin ID
+  clipboard-history delete ID
+  clipboard-history clear      forget everything not pinned
+
+Entries live in $XDG_DATA_HOME/alvarium/clipboard (or $ALVARIUM_CLIPBOARD): index.json
+and one file each.
+Copies a password manager marks as secret are never stored.
+"""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+FOLDER = Path(os.environ.get('ALVARIUM_CLIPBOARD')
+              or Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'alvarium/clipboard')
+# Unpinned entries kept; older ones go.
+LIMIT = 60
+# Larger copies, like a whole video, aren't worth keeping.
+MAX_BYTES = 16 * 1024 * 1024
+PREVIEW = 600
+IMAGE_TYPES = ('image/png', 'image/jpeg', 'image/webp')
+TEXT_TYPES = ('text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING', 'TEXT')
+SECRET_TYPES = ('x-kde-passwordManagerHint',)
+
+
+@contextlib.contextmanager
+def locked(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / '.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def read_index(folder):
+    try:
+        entries = json.loads((folder / 'index.json').read_text())
+        return entries if isinstance(entries, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def write_index(folder, entries):
+    temporary = folder / 'index.json.tmp'
+    temporary.write_text(json.dumps(entries, indent=1, ensure_ascii=False) + '\n')
+    temporary.replace(folder / 'index.json')
+
+
+def ordered(entries):
+    return sorted(entries, key=lambda entry: (not entry.get('pinned'), -entry['time']))
+
+
+def add(folder, kind, data, now=None):
+    """Store a copy, or bring an identical earlier one to the top. Returns its id."""
+    if not data or len(data) > MAX_BYTES or (kind == 'text' and not data.strip()):
+        return None
+    key = hashlib.sha256(kind.encode() + b'\0' + data).hexdigest()[:20]
+    now = now if now is not None else time.time()
+    with locked(folder):
+        entries = read_index(folder)
+        existing = next((entry for entry in entries if entry['id'] == key), None)
+        if existing:
+            existing['time'] = now
+        else:
+            suffix = '.png' if kind == 'image' else '.txt'
+            (folder / (key + suffix)).write_bytes(data)
+            entry = {'id': key, 'kind': kind, 'file': key + suffix, 'time': now, 'pinned': False}
+            if kind == 'text':
+                entry['text'] = data.decode('utf-8', 'replace')[:PREVIEW]
+            entries.append(entry)
+        # Past the limit, the oldest unpinned copies go.
+        unpinned = sorted((entry for entry in entries if not entry.get('pinned')), key=lambda entry: -entry['time'])
+        for stale in unpinned[LIMIT:]:
+            entries.remove(stale)
+            (folder / stale['file']).unlink(missing_ok=True)
+        write_index(folder, entries)
+    return key
+
+
+def update(folder, key, change):
+    with locked(folder):
+        entries = read_index(folder)
+        entry = next((entry for entry in entries if entry['id'] == key), None)
+        if entry is None:
+            raise SystemExit(f'No clipboard entry {key}')
+        if change(entries, entry) == 'remove':
+            entries.remove(entry)
+            (folder / entry['file']).unlink(missing_ok=True)
+        write_index(folder, entries)
+        return entry
+
+
+def clear(folder):
+    with locked(folder):
+        entries = read_index(folder)
+        for entry in [entry for entry in entries if not entry.get('pinned')]:
+            entries.remove(entry)
+            (folder / entry['file']).unlink(missing_ok=True)
+        write_index(folder, entries)
+
+
+def paste(*args):
+    return subprocess.run(['wl-paste', '--no-newline', *args], capture_output=True, timeout=5).stdout
+
+
+def store(folder):
+    # wl-paste --watch says when the clipboard was cleared or marked sensitive.
+    if os.environ.get('CLIPBOARD_STATE') in ('nil', 'clear', 'sensitive'):
+        return None
+    types = paste('--list-types').decode('utf-8', 'replace').split()
+    if any(kind in types for kind in SECRET_TYPES):
+        return None
+    image = next((kind for kind in IMAGE_TYPES if kind in types), None)
+    if image == 'image/png':
+        return add(folder, 'image', paste('--type', 'image/png'))
+    text = next((kind for kind in TEXT_TYPES if kind in types), None)
+    if text:
+        return add(folder, 'text', paste('--type', text))
+    if image:
+        # Stored as PNG, whatever the source offered.
+        return add(folder, 'image', paste('--type', 'image/png'))
+    return None
+
+
+def listing(folder):
+    entries = ordered(read_index(folder))
+    for entry in entries:
+        entry['path'] = str(folder / entry['file'])
+    return entries
+
+
+def main(argv):
+    command = argv[1] if len(argv) > 1 else ''
+    key = argv[2] if len(argv) > 2 else ''
+    if command == 'watch':
+        os.execvp('wl-paste', ['wl-paste', '--watch', str(Path(__file__).resolve()), 'store'])
+    elif command == 'store':
+        # The watcher hands the copy over on stdin; it's read again by type.
+        if not sys.stdin.isatty():
+            sys.stdin.buffer.read()
+        store(FOLDER)
+    elif command == 'list':
+        print(json.dumps(listing(FOLDER), ensure_ascii=False))
+    elif command == 'copy' and key:
+        entry = update(FOLDER, key, lambda entries, entry: entry.update(time=time.time()))
+        with open(FOLDER / entry['file'], 'rb') as source:
+            subprocess.run(['wl-copy', '--type', 'image/png' if entry['kind'] == 'image' else 'text/plain;charset=utf-8'],
+                           stdin=source, check=True, timeout=5)
+    elif command in ('pin', 'unpin') and key:
+        update(FOLDER, key, lambda entries, entry: entry.update(pinned=command == 'pin'))
+    elif command == 'delete' and key:
+        update(FOLDER, key, lambda entries, entry: 'remove')
+    elif command == 'clear':
+        clear(FOLDER)
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

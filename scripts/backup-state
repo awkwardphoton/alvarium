@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Save what makes this Alvarium yours, to bring to a fresh install.
+
+  scripts/backup-state [FILE]      default: ~/alvarium-state-DATE.tar.gz
+
+It saves your settings and choices in the checkout (settings.json,
+kids-space.json, the Files, Music and Jellyfin preferences, the current
+colors and the Pixel clock and weather fonts you copied in), your monitor
+layout (~/.config/hypr/alvarium-monitors.lua), ~/.local/state/alvarium (the
+assistant's chats, Muse pairing, and calendar and Jellyfin sign-ins when they
+are kept in files rather than the keyring), ~/.local/share/alvarium (clipboard
+history, your photo and characters; not the Muse SDK or the music tag
+backups), ~/.face and ~/Pictures/Wallpapers.
+
+Bring it back on the new computer with: scripts/install --restore FILE
+(or ./install.sh --restore FILE). The file can hold sign-ins, so it is
+written readable only by you; keep it somewhere private.
+"""
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parent.parent
+HOME = Path.home()
+ALVARIUM = ['settings.json', 'kids-space.json', 'jellyfin-preferences.ini', 'files-preferences.ini',
+         'music-preferences.ini', 'themes/custom.json', '.cache/dynamic-colors.json',
+         'assets/fonts/clock', 'assets/fonts/weather']
+YOURS = ['.config/hypr/alvarium-monitors.lua', '.local/state/alvarium', '.local/share/alvarium', '.face', 'Pictures/Wallpapers']
+# Rebuilt by the installer, or too big to carry around.
+SKIP = {'.local/share/alvarium/muse/venv', '.local/share/alvarium/muse/sdk', '.local/share/alvarium/music-tag-backups'}
+# Fonts in the checkout that are committed, so not worth saving.
+COMMITTED_SUFFIXES = {'.md'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('file', nargs='?', default=str(HOME / f'alvarium-state-{datetime.now():%Y%m%d-%H%M}.tar.gz'))
+    parser.add_argument('--dry-run', action='store_true', help='list what would be saved')
+    args = parser.parse_args()
+    members = []
+    for base, names, top in ((ROOT, ALVARIUM, 'alvarium'), (HOME, YOURS, 'home')):
+        for name in names:
+            path = base / name
+            files = [path] if path.is_file() else sorted(p for p in path.rglob('*') if p.is_file()) if path.is_dir() else []
+            for file in files:
+                relative = file.relative_to(base)
+                if file.is_symlink() or any(str(relative).startswith(skip) for skip in SKIP if top == 'home'):
+                    continue
+                if top == 'alvarium' and file.suffix in COMMITTED_SUFFIXES:
+                    continue
+                members.append((file, f'{top}/{relative}'))
+    size = sum(file.stat().st_size for file, _ in members)
+    for file, name in members:
+        if args.dry_run:
+            print(name)
+    print(f'{len(members)} files, {size / 1e6:.1f} MB', file=sys.stderr)
+    if args.dry_run:
+        return
+    target = Path(args.file).expanduser()
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream, tarfile.open(fileobj=stream, mode='w:gz') as tar:
+        for file, name in members:
+            tar.add(file, arcname=name, recursive=False)
+    print(f'Saved {target}')
+    print('On the new computer: scripts/install --restore ' + str(target))
+
+
+if __name__ == '__main__':
+    main()

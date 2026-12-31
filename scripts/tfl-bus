@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Live TfL bus arrivals for the desktop bus widget, and bus stop search.
+
+  tfl-bus arrivals STOP_ID   the next buses at a stop, as JSON
+  tfl-bus search QUERY       bus stops matching a name or the 5-digit code on
+                             the stop's sign, as JSON
+
+Uses the open TfL Unified API, which needs no key at this request rate.
+Arrivals are cached for a short while, since every screen's widget asks.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import json
+from pathlib import Path
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = 'https://api.tfl.gov.uk'
+CACHE = Path(__file__).resolve().parent.parent / '.cache/tfl'
+CACHE_SECONDS = 20
+# How long the last arrivals stand in when TfL fails, such as on a rate limit.
+STALE_SECONDS = 600
+# NaPTAN IDs of single stops: 490… in London, other area codes beyond it, such
+# as 210… in Hertfordshire. Stop areas (…G…) group stops and have no arrivals.
+STOP_ID = re.compile(r'^[0-9]{3}(?!G)[0-9A-Z]{3,13}$')
+STOP_AREA = re.compile(r'^[0-9]{3}G[0-9A-Z]{1,12}$')
+MAX_ARRIVALS = 8
+MAX_STOPS = 12
+
+
+def text(value):
+    # TfL sends the string "null" for some missing fields.
+    return '' if value in (None, 'null') else str(value)
+
+
+def fetch(path):
+    request = urllib.request.Request(API + path, headers={'User-Agent': 'Alvarium desktop bus widget'})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        return json.load(response)
+
+
+def stop_summary(stop):
+    towards = next((item['value'] for item in stop.get('additionalProperties', [])
+                    if item.get('key') == 'Towards'), stop.get('towards', ''))
+    return {
+        'id': stop.get('naptanId') or stop.get('id'),
+        'name': stop.get('commonName') or stop.get('name', ''),
+        'letter': stop.get('stopLetter') or '',
+        # Outside London stops have no letter, only "opp" or "nr" the landmark.
+        'indicator': '' if stop.get('stopLetter') else (stop.get('indicator') or ''),
+        'towards': text(towards),
+        'code': stop.get('smsCode') or '',
+        'lines': sorted({line['name'] for line in stop.get('lines', [])}, key=line_order),
+    }
+
+
+def line_order(name):
+    # Day routes by number first, then letters like N15 and SL6.
+    digits = re.sub(r'\D', '', name)
+    return (not name[0].isdigit(), int(digits) if digits else 0, name)
+
+
+def arrivals_from(raw, now):
+    rows = []
+    for item in raw:
+        expected = datetime.datetime.fromisoformat(item['expectedArrival'].replace('Z', '+00:00'))
+        seconds = int((expected - now).total_seconds())
+        if seconds < -30:
+            continue
+        rows.append({'vehicle': item.get('vehicleId', ''), 'line': item.get('lineName', ''), 'destination': item.get('destinationName', ''),
+                     'expected': expected.strftime('%Y-%m-%dT%H:%M:%SZ'), 'seconds': max(0, seconds)})
+    rows.sort(key=lambda row: row['seconds'])
+    return rows[:MAX_ARRIVALS]
+
+
+def arrivals(stop_id, now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    raw = fetch('/StopPoint/' + stop_id + '/Arrivals')
+    first = raw[0] if raw else {}
+    # London platforms are stop letters; elsewhere they are "opp", "nr" and the like.
+    platform = text(first.get('platformName'))
+    lettered = re.fullmatch(r'[A-Z0-9]{1,2}', platform) is not None
+    stop = {'id': stop_id, 'name': (first.get('stationName') or '').split('  / ')[0].strip(),
+            'letter': platform if lettered else '', 'indicator': '' if lettered else platform,
+            'towards': text(first.get('towards'))}
+    if not raw:
+        # No buses due: describe the stop from its record. Outside London that
+        # is its stop area's record, with the stop among the children.
+        stop = stop_summary(find_stop(fetch('/StopPoint/' + stop_id), stop_id) or {'naptanId': stop_id})
+    return {'stop': stop, 'arrivals': arrivals_from(raw, now), 'updated': now.strftime('%Y-%m-%dT%H:%M:%SZ')}
+
+
+def find_stop(record, stop_id):
+    if record.get('naptanId') == stop_id:
+        return record
+    for child in record.get('children', []):
+        found = find_stop(child, stop_id)
+        if found:
+            return found
+    return None
+
+
+def destinations(stop_id):
+    # Where each route goes from this stop, for stops TfL gives no direction.
+    try:
+        sections = fetch('/StopPoint/' + stop_id + '/Route')
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return []
+    routes = {(section.get('lineId', '').upper(), section.get('destinationName', '')) for section in sections
+              if section.get('isActive', True) and section.get('serviceType', 'Regular') == 'Regular'}
+    return [{'line': line, 'destination': destination} for line, destination in sorted(routes, key=lambda route: line_order(route[0])) if line]
+
+
+def cached_arrivals(stop_id):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / (stop_id + '.json')
+    try:
+        if time.time() - path.stat().st_mtime < CACHE_SECONDS:
+            return json.loads(path.read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        result = arrivals(stop_id)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        # Keep showing the last arrivals for a while; the countdown still runs from them.
+        try:
+            if time.time() - path.stat().st_mtime < STALE_SECONDS:
+                return dict(json.loads(path.read_text()), stale=True)
+        except (OSError, ValueError):
+            pass
+        raise
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(result))
+    temporary.replace(path)
+    return result
+
+
+def search(query):
+    found = fetch('/StopPoint/Search/' + urllib.parse.quote(query) + '?modes=bus&maxResults=' + str(MAX_STOPS))
+    ids = [match['id'] for match in found.get('matches', [])
+           if STOP_ID.match(match.get('id', '')) or STOP_AREA.match(match.get('id', ''))][:MAX_STOPS]
+    if not ids:
+        return {'stops': []}
+    # One request for every stop's letter, direction and routes. Outside London
+    # search finds stop areas, whose children are the stops on each side.
+    details = fetch('/StopPoint/' + ','.join(ids))
+    details = details if isinstance(details, list) else [details]
+    by_id = {stop.get('naptanId'): stop for stop in details}
+    stops, seen = [], set()
+    def collect(stop):
+        stop_id = stop.get('naptanId', '')
+        if STOP_ID.match(stop_id):
+            if stop_id not in seen and 'bus' in stop.get('modes', ['bus']):
+                seen.add(stop_id)
+                stops.append(stop_summary(stop))
+        else:
+            for child in stop.get('children', []):
+                collect(child)
+    for stop_id in ids:
+        if stop_id in by_id:
+            collect(by_id[stop_id])
+    stops = stops[:MAX_STOPS]
+    undirected = [stop for stop in stops if not stop['towards']]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for stop, routes in zip(undirected, pool.map(lambda stop: destinations(stop['id']), undirected)):
+            stop['routes'] = routes
+    return {'stops': stops}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('arrivals').add_argument('stop')
+    commands.add_parser('search').add_argument('query')
+    args = parser.parse_args()
+    try:
+        if args.command == 'arrivals':
+            if not STOP_ID.match(args.stop):
+                raise ValueError('Not a bus stop ID')
+            result = cached_arrivals(args.stop)
+        else:
+            query = args.query.strip()
+            if not query:
+                raise ValueError('Type a stop name or the code on its sign')
+            result = search(query)
+    except urllib.error.HTTPError as error:
+        result = {'error': 'TfL could not find that stop' if error.code == 404
+                  else 'TfL is busy, trying again shortly' if error.code == 429 else 'TfL is not responding'}
+    except (urllib.error.URLError, TimeoutError, OSError):
+        result = {'error': 'Could not reach TfL'}
+    except ValueError as error:
+        result = {'error': str(error)}
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    main()

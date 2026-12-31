@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Collect screensaver photos from a shared Google Photos album and a local folder.
+
+`sync` reads the album's photo list and looks up place names; `list` prints
+every photo as one JSON object for ScreensaverPhotos.qml without touching the
+network. Album photos are not downloaded: the screensaver loads each one from
+Google at the size it is shown.
+"""
+import argparse
+import concurrent.futures
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+TIMEOUT = 20
+AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+GEOCODER_AGENT = "Alvarium-screensaver/1.0 (personal desktop shell)"
+RPC = "https://photos.google.com/_/PhotosUi/data/batchexecute"
+NOMINATIM = "https://nominatim.openstreetmap.org/reverse"
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".heic", ".avif"}
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "alvarium" / "screensaver"
+
+
+def read_json(path, fallback):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return fallback
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data))
+    temporary.replace(path)
+
+
+def fetch(url, data=None, headers=None):
+    request = urllib.request.Request(url, data=data, headers={"User-Agent": AGENT, **(headers or {})})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.geturl(), response.read()
+
+
+# Google Photos ------------------------------------------------------------
+
+def page_data(html, key):
+    match = re.search(r"AF_initDataCallback\(\{key: '" + re.escape(key) + r"'.*?data:(.*?), sideChannel: \{\}\}\);</script>", html, re.S)
+    return json.loads(match.group(1)) if match else None
+
+
+def rpc(rpc_id, arguments):
+    body = urllib.parse.urlencode({"f.req": json.dumps([[[rpc_id, json.dumps(arguments), None, "generic"]]])}).encode()
+    _, text = fetch(RPC + "?rpcids=" + rpc_id, body, {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+    for line in text.decode("utf-8", "replace").splitlines():
+        if line.startswith('[["wrb.fr"'):
+            payload = json.loads(line)[0][2]
+            return json.loads(payload) if payload else None
+    return None
+
+
+def album_item(item):
+    """[id, [url, width, height, ...], taken ms, hash, timezone offset ms, ...]"""
+    return {"id": item[0], "url": item[1][0], "width": item[1][1], "height": item[1][2],
+            "taken": item[2], "offset": item[4] if isinstance(item[4], (int, float)) else 0}
+
+
+def read_album(link):
+    final, body = fetch(link)
+    html = body.decode("utf-8", "replace")
+    data = page_data(html, "ds:1")
+    if not data or not data[3]:
+        raise RuntimeError("That link is not a public shared album.")
+    key = urllib.parse.parse_qs(urllib.parse.urlparse(final).query).get("key", [""])[0]
+    album_id, name = data[3][0], data[3][1] or "Google Photos"
+    items = [album_item(item) for item in data[1] or []]
+    token, seen = data[2], set()
+    while token and token not in seen:
+        seen.add(token)
+        more = rpc("snAcKc", [album_id, token, None, key])
+        if not more or not more[1]:
+            break
+        items.extend(album_item(item) for item in more[1])
+        token = more[2]
+    unique = {item["id"]: item for item in items}
+    return name, key, list(unique.values())
+
+
+def photo_coordinates(photo_id, key):
+    """Coordinates are in fDcn4b's [9][0] as degrees × 10⁷, when the owner shares location."""
+    try:
+        info = rpc("fDcn4b", [photo_id, 1, key])[0]
+        latitude, longitude = info[9][0]
+        return [latitude / 1e7, longitude / 1e7]
+    except (TypeError, IndexError, ValueError, OSError):
+        return None
+
+
+# Places -------------------------------------------------------------------
+
+class Places:
+    def __init__(self):
+        self.path = CACHE / "places.json"
+        self.names = read_json(self.path, {})
+        self.last = 0.0
+
+    @staticmethod
+    def key(coordinates):
+        return "%.3f,%.3f" % tuple(coordinates)
+
+    def cached(self, coordinates):
+        return self.names.get(self.key(coordinates), "") if coordinates else ""
+
+    def lookup(self, coordinates):
+        if not coordinates:
+            return ""
+        key = self.key(coordinates)
+        if key in self.names:
+            return self.names[key]
+        # Nominatim allows one request a second.
+        time.sleep(max(0.0, 1.1 - (time.monotonic() - self.last)))
+        self.last = time.monotonic()
+        query = urllib.parse.urlencode({"lat": coordinates[0], "lon": coordinates[1], "format": "jsonv2",
+                                        "zoom": 12, "accept-language": "en"})
+        try:
+            request = urllib.request.Request(NOMINATIM + "?" + query, headers={"User-Agent": GEOCODER_AGENT})
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                result = json.loads(response.read())
+        except (OSError, ValueError):
+            return ""
+        self.names[key] = place_name(result.get("address") or {})
+        write_json(self.path, self.names)
+        return self.names[key]
+
+
+def place_name(address):
+    # Towns come before cities: in the UK "city" is often the council district.
+    local = next((address[field] for field in ("town", "village", "city", "suburb", "hamlet", "municipality", "county", "state")
+                  if address.get(field)), "")
+    country = address.get("country", "")
+    return ", ".join(part for part in (local, country) if part)
+
+
+# Local folder -------------------------------------------------------------
+
+def exif_details(path):
+    """Width and height as displayed, the original date and GPS coordinates."""
+    from PIL import Image
+    with Image.open(path) as image:
+        width, height = image.size
+        exif = image.getexif()
+    if exif.get(274) in (5, 6, 7, 8):
+        width, height = height, width
+    taken = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+    gps = exif.get_ifd(0x8825)
+    coordinates = None
+    try:
+        def degrees(value, reference):
+            number = float(value[0]) + float(value[1]) / 60 + float(value[2]) / 3600
+            return -number if reference in ("S", "W") else number
+        if gps.get(2) and gps.get(4):
+            coordinates = [degrees(gps[2], gps.get(1)), degrees(gps[4], gps.get(3))]
+    except (TypeError, ValueError, ZeroDivisionError, IndexError):
+        coordinates = None
+    date = ""
+    if isinstance(taken, str):
+        try:
+            date = datetime.datetime.strptime(taken.strip()[:19], "%Y:%m:%d %H:%M:%S").date().isoformat()
+        except ValueError:
+            date = ""
+    return width, height, date, coordinates
+
+
+def scan_folder(folder):
+    """Folder photos with metadata cached by path and modification time."""
+    root = Path(folder).expanduser()
+    if not folder or not root.is_dir():
+        return []
+    cache_path = CACHE / "folder.json"
+    cache = read_json(cache_path, {})
+    photos, fresh = [], {}
+    for path in sorted(root.rglob("*")):
+        if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file():
+            continue
+        stamp = path.stat().st_mtime
+        entry = cache.get(str(path))
+        if not entry or entry.get("mtime") != stamp:
+            try:
+                width, height, date, coordinates = exif_details(path)
+            except Exception:
+                continue
+            entry = {"mtime": stamp, "width": width, "height": height, "date": date, "coordinates": coordinates}
+        fresh[str(path)] = entry
+        photos.append((path, entry))
+    if fresh != cache:
+        write_json(cache_path, fresh)
+    return [{"source": path.as_uri(), "width": entry["width"], "height": entry["height"], "date": entry["date"],
+             "coordinates": entry["coordinates"], "album": root.name} for path, entry in photos]
+
+
+# Commands -----------------------------------------------------------------
+
+def sync(link, folder):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    lock = open(CACHE / "sync.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # Another sync is already running.
+    places = Places()
+    for photo in scan_folder(folder):
+        places.lookup(photo["coordinates"])
+    # Photos are streamed from Google, so earlier downloads are no longer needed.
+    shutil.rmtree(CACHE / "album", ignore_errors=True)
+    index_path = CACHE / "album.json"
+    if not link:
+        return 0
+    index = read_json(index_path, {})
+    known = index.get("photos", {}) if index.get("link") == link else {}
+    name, key, items = read_album(link)
+
+    def describe(item):
+        entry = known.get(item["id"]) or {}
+        coordinates = entry["coordinates"] if "coordinates" in entry else photo_coordinates(item["id"], key)
+        taken = datetime.datetime.fromtimestamp((item["taken"] + item["offset"]) / 1000, datetime.timezone.utc)
+        # The URL changes between syncs, so it is always taken from the latest page.
+        return item["id"], {"url": item["url"], "width": item["width"], "height": item["height"],
+                            "date": taken.date().isoformat(), "coordinates": coordinates}
+
+    photos = {}
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for count, (photo_id, entry) in enumerate(pool.map(describe, items), 1):
+            photos[photo_id] = entry
+            if count % 100 == 0:
+                write_json(index_path, {"link": link, "name": name, "photos": {**known, **photos}})
+    write_json(index_path, {"link": link, "name": name, "synced": int(time.time()), "photos": photos})
+    for entry in photos.values():
+        places.lookup(entry["coordinates"])
+    return 0
+
+
+def listing(link, folder):
+    places = Places()
+    photos = []
+    index = read_json(CACHE / "album.json", {})
+    if link and index.get("link") == link:
+        for entry in index.get("photos", {}).values():
+            if entry.get("url"):
+                photos.append({"source": entry["url"], "remote": True, "width": entry["width"], "height": entry["height"],
+                               "date": entry["date"], "coordinates": entry.get("coordinates"), "album": index.get("name", "")})
+    photos.extend(scan_folder(folder))
+    for photo in photos:
+        photo["place"] = places.cached(photo.pop("coordinates"))
+    return {"photos": photos, "album": index.get("name", "") if link else "", "synced": index.get("synced", 0) if link else 0}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["sync", "list"])
+    parser.add_argument("--album", default="")
+    parser.add_argument("--folder", default="")
+    arguments = parser.parse_args()
+    if arguments.command == "list":
+        print(json.dumps(listing(arguments.album.strip(), arguments.folder)))
+        return 0
+    try:
+        return sync(arguments.album.strip(), arguments.folder)
+    except (OSError, RuntimeError, ValueError) as error:
+        print("Could not sync the album: %s" % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

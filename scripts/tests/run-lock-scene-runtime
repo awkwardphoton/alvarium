@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Opens a window on the running Wayland session for a few seconds: the lock
+# content hosts the shell's top bar, which offscreen rendering cannot load.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.lock-scene-runtime-XXXXXX.qml")"
+trap 'rm -f "$test_file"' EXIT
+cp "$root/scripts/tests/lock-scene-runtime.qml" "$test_file"
+QT_QPA_PLATFORM=wayland timeout 20 quickshell -p "$test_file"

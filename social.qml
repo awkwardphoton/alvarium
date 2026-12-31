@@ -1,0 +1,2 @@
+import "modules/social"
+SocialApp {}

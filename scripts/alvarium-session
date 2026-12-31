@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# The "Alvarium" login session (system/alvarium.desktop). Starts Hyprland with the
+# config for this account's type from /etc/alvarium/accounts.json:
+#   adult  their own ~/.config/hypr/hyprland.lua, or session/adult.lua
+#   child  session/child.lua: Kids Space and nothing else
+#   none   session/welcome.lua, which asks; then the chosen one starts.
+# Leaving the Welcome screen without choosing ends the session.
+set -u
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+for attempt in 1 2; do
+    kind="$("$root/scripts/alvarium-account" type "${USER:-$(id -un)}" 2>/dev/null || echo none)"
+    case "$kind" in
+        adult)
+            config="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprland.lua"
+            [[ -f "$config" ]] || config="$root/session/adult.lua"
+            exec start-hyprland -- -c "$config"
+            ;;
+        child)
+            exec start-hyprland -- -c "$root/session/child.lua"
+            ;;
+        *)
+            [[ $attempt == 1 ]] && start-hyprland -- -c "$root/session/welcome.lua"
+            ;;
+    esac
+done
+exit 0

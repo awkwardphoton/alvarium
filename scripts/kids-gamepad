@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Turn game controllers into Kids Space navigation, one JSON line per action.
+
+Reads every evdev device that has gamepad buttons (needs the `input` group or
+the seat's uaccess ACL), picks up controllers plugged in later, and repeats a
+held direction like a keyboard does. Actions: up, down, left, right, activate,
+back, prev, next, home.
+
+Nintendo Switch Pro Controllers are read from hidraw when no Nintendo driver
+has claimed them (hid-generic can't decode their reports, so evdev stays
+silent). With hid-nintendo loaded they come through evdev like any pad. On
+both paths A, the right-hand button, opens and B, the bottom one, goes back,
+as on a Switch.
+"""
+import array
+import fcntl
+import glob
+import json
+import os
+import select
+import struct
+import sys
+import time
+
+EV_KEY, EV_ABS = 0x01, 0x03
+BTN_SOUTH, BTN_EAST = 0x130, 0x131
+BUTTONS = {
+    BTN_SOUTH: 'activate',  # A on Xbox-style pads
+    BTN_EAST: 'back',       # B on Xbox-style pads
+    0x133: 'activate',      # X (BTN_NORTH on most pads)
+    0x136: 'prev', 0x137: 'next',   # shoulders
+    0x138: 'prev', 0x139: 'next',   # triggers as buttons
+    0x13b: 'activate',      # start
+    0x13c: 'home',          # home / guide
+    0x220: 'up', 0x221: 'down', 0x222: 'left', 0x223: 'right',  # d-pad as buttons
+}
+# hid-nintendo reports buttons by position, so A (right) is BTN_EAST.
+NINTENDO_BUTTONS = {**BUTTONS, BTN_SOUTH: 'back', BTN_EAST: 'activate'}
+NINTENDO_VENDOR = 0x057e
+ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y = 0x00, 0x01, 0x10, 0x11
+EVENT = struct.Struct('llHHi')
+REPEAT_DELAY, REPEAT_EVERY = 0.45, 0.16
+RESCAN_EVERY = 2.0
+# Stick hysteresis: tip past this share of the reach to start, back under the other to let go.
+STICK_ON, STICK_OFF = 0.6, 0.35
+
+
+def ioc_read(number, size):
+    return (2 << 30) | (size << 16) | (ord('E') << 8) | number
+
+
+def key_bits(handle):
+    bits = array.array('B', [0] * 96)
+    fcntl.ioctl(handle, ioc_read(0x20 + EV_KEY, len(bits)), bits)
+    return bits
+
+
+def has_bit(bits, code):
+    return bool(bits[code // 8] & (1 << (code % 8)))
+
+
+def vendor(handle):
+    info = array.array('H', [0] * 4)
+    try:
+        fcntl.ioctl(handle, ioc_read(0x02, info.itemsize * len(info)), info)
+        return info[1]
+    except OSError:
+        return 0
+
+
+def axis_range(handle, axis):
+    info = array.array('i', [0] * 6)
+    try:
+        fcntl.ioctl(handle, ioc_read(0x40 + axis, info.itemsize * len(info)), info)
+        return info[1], info[2]
+    except OSError:
+        return -32768, 32767
+
+
+def stick_direction(offset, horizontal, current):
+    """offset runs -1..1, positive right or down."""
+    if current and abs(offset) > STICK_OFF and (offset > 0) == (current in ('right', 'down')):
+        return current
+    if abs(offset) < STICK_ON:
+        return None
+    if horizontal:
+        return 'right' if offset > 0 else 'left'
+    return 'down' if offset > 0 else 'up'
+
+
+class Pad:
+    """A controller. read() returns (buttons pressed, {source: direction or None})."""
+    def __init__(self, path, handle):
+        self.path, self.handle = path, handle
+        self.held = {}
+
+
+class EvdevPad(Pad):
+    def __init__(self, path, handle):
+        super().__init__(path, handle)
+        self.buttons = NINTENDO_BUTTONS if vendor(handle) == NINTENDO_VENDOR else BUTTONS
+        self.ranges = {axis: axis_range(handle, axis) for axis in (ABS_X, ABS_Y)}
+
+    def read(self):
+        data = os.read(self.handle, EVENT.size * 64)
+        pressed, directions = [], {}
+        for offset in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _, _, kind, code, value = EVENT.unpack_from(data, offset)
+            if kind == EV_KEY and code in self.buttons:
+                action = self.buttons[code]
+                if action in ('up', 'down', 'left', 'right'):
+                    directions[('button', code)] = action if value else None
+                elif value == 1:
+                    pressed.append(action)
+            elif kind == EV_ABS and code == ABS_HAT0X:
+                directions[('hat', code)] = 'left' if value < 0 else 'right' if value > 0 else None
+            elif kind == EV_ABS and code == ABS_HAT0Y:
+                directions[('hat', code)] = 'up' if value < 0 else 'down' if value > 0 else None
+            elif kind == EV_ABS and code in (ABS_X, ABS_Y):
+                low, high = self.ranges[code]
+                offset_ = (value - (low + high) / 2) / max(1, (high - low) / 2)
+                key = ('stick', code)
+                directions[key] = stick_direction(offset_, code == ABS_X, self.held.get(key))
+        return pressed, directions
+
+
+class SwitchHidPad(Pad):
+    """A Switch Pro Controller read straight from its 0x30 input reports."""
+    # Byte, bit, action. Byte 3: Y X B A - - R ZR; 4: - + RS LS Home -; 5: v ^ > < - - L ZL.
+    BITS = [(3, 0x08, 'activate'), (3, 0x04, 'back'), (3, 0x02, 'activate'), (3, 0x40, 'next'), (3, 0x80, 'next'),
+            (4, 0x02, 'activate'), (4, 0x10, 'home'), (5, 0x40, 'prev'), (5, 0x80, 'prev')]
+    DPAD = [(5, 0x02, 'up'), (5, 0x01, 'down'), (5, 0x08, 'left'), (5, 0x04, 'right')]
+    STICK_REACH = 1400  # Raw 12-bit stick travel from centre, roughly.
+
+    def __init__(self, path, handle):
+        super().__init__(path, handle)
+        self.last = 0
+        self.centre = None
+        self.opened = time.monotonic()
+        self.woken = False
+
+    def wake(self):
+        # Over USB a controller nobody has spoken to stays quiet: handshake,
+        # then ask it to stay in HID mode so the 0x30 reports start.
+        self.woken = True
+        for command in (b'\x80\x02', b'\x80\x04'):
+            try:
+                os.write(self.handle, command)
+            except OSError:
+                return
+
+    def read(self):
+        data = os.read(self.handle, 64)
+        pressed, directions = [], {}
+        if len(data) < 12 or data[0] != 0x30:
+            return pressed, directions
+        state = data[3] | data[4] << 8 | data[5] << 16
+        for byte, bit, action in self.BITS:
+            mask = bit << (8 * (byte - 3))
+            if state & mask and not self.last & mask:
+                pressed.append(action)
+        for byte, bit, action in self.DPAD:
+            mask = bit << (8 * (byte - 3))
+            if (state ^ self.last) & mask:
+                directions[('dpad', action)] = action if state & mask else None
+        self.last = state
+        x = data[6] | (data[7] & 0x0F) << 8
+        y = data[7] >> 4 | data[8] << 4
+        if self.centre is None:
+            self.centre = (x, y)  # The stick at rest when first seen.
+        for axis, value, centre in (('x', x, self.centre[0]), ('y', y, self.centre[1])):
+            offset = (value - centre) / self.STICK_REACH
+            if axis == 'y':
+                offset = -offset  # Up is larger on a Switch stick.
+            key = ('stick', axis)
+            directions[key] = stick_direction(offset, axis == 'x', self.held.get(key))
+        return pressed, directions
+
+
+def emit(action):
+    print(json.dumps({'action': action}), flush=True)
+
+
+def hid_driver(hidraw):
+    try:
+        return os.path.basename(os.readlink('/sys/class/hidraw/' + hidraw + '/device/driver'))
+    except OSError:
+        return ''
+
+
+def hid_id(hidraw):
+    try:
+        with open('/sys/class/hidraw/' + hidraw + '/device/uevent') as handle:
+            for line in handle:
+                if line.startswith('HID_ID='):
+                    _, vendor_, product = line.strip().split('=')[1].split(':')
+                    return int(vendor_, 16), int(product, 16)
+    except (OSError, ValueError):
+        pass
+    return 0, 0
+
+
+def scan(pads):
+    known = {pad.path for pad in pads.values()}
+    for path in sorted(glob.glob('/dev/input/event*')):
+        if path in known:
+            continue
+        try:
+            handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            bits = key_bits(handle)
+            if has_bit(bits, BTN_SOUTH) or has_bit(bits, 0x220):
+                pads[handle] = EvdevPad(path, handle)
+                continue
+        except OSError:
+            pass
+        os.close(handle)
+    for path in sorted(glob.glob('/dev/hidraw*')):
+        name = os.path.basename(path)
+        # Only Pro Controllers (and Joy-Con grips) left to the generic driver.
+        if path in known or hid_id(name) not in ((NINTENDO_VENDOR, 0x2009), (NINTENDO_VENDOR, 0x200e)) \
+                or hid_driver(name) != 'hid-generic':
+            continue
+        try:
+            handle = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            try:
+                handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+        pads[handle] = SwitchHidPad(path, handle)
+
+
+def main():
+    pads, repeats = {}, {}
+    next_scan = 0.0
+    while True:
+        now = time.monotonic()
+        if now >= next_scan:
+            scan(pads)
+            next_scan = now + RESCAN_EVERY
+        for pad in pads.values():
+            if isinstance(pad, SwitchHidPad) and not pad.woken and pad.centre is None and now - pad.opened > 1:
+                pad.wake()
+        deadline = min([next_scan] + [due for due, _ in repeats.values()])
+        ready, _, _ = select.select(list(pads), [], [], max(0.0, deadline - time.monotonic()))
+        for handle in ready:
+            pad = pads[handle]
+            try:
+                pressed, directions = pad.read()
+            except BlockingIOError:
+                continue
+            except OSError:
+                os.close(handle)
+                del pads[handle]
+                for source in [source for source in repeats if source[0] == handle]:
+                    del repeats[source]
+                continue
+            for action in pressed:
+                emit(action)
+            for key, direction in directions.items():
+                if direction == pad.held.get(key):
+                    continue
+                pad.held[key] = direction
+                source = (handle,) + key
+                if direction:
+                    emit(direction)
+                    repeats[source] = (time.monotonic() + REPEAT_DELAY, direction)
+                else:
+                    repeats.pop(source, None)
+        now = time.monotonic()
+        for source, (due, direction) in list(repeats.items()):
+            if now >= due:
+                emit(direction)
+                repeats[source] = (now + REPEAT_EVERY, direction)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(0)

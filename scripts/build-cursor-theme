@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Render the Alvarium SVG cursors and compile standard Xcursor files via libXcursor."""
+import argparse
+import ctypes as C
+from ctypes.util import find_library
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / 'assets/cursor'
+
+class XcursorImage(C.Structure):
+    _fields_ = [(name, C.c_uint32) for name in ('version','size','width','height','xhot','yhot','delay')] + [('pixels', C.POINTER(C.c_uint32))]
+
+class XcursorImages(C.Structure):
+    _fields_ = [('nimage', C.c_int), ('images', C.POINTER(C.POINTER(XcursorImage))), ('name', C.c_char_p)]
+
+def xcursor_library():
+    library = find_library('Xcursor')
+    if not library: raise RuntimeError('libXcursor is required to build the cursor theme.')
+    lib = C.CDLL(library)
+    lib.XcursorImageCreate.argtypes = [C.c_int, C.c_int]
+    lib.XcursorImageCreate.restype = C.POINTER(XcursorImage)
+    lib.XcursorImagesCreate.argtypes = [C.c_int]
+    lib.XcursorImagesCreate.restype = C.POINTER(XcursorImages)
+    lib.XcursorImagesDestroy.argtypes = [C.POINTER(XcursorImages)]
+    lib.XcursorFilenameSaveImages.argtypes = [C.c_char_p, C.POINTER(XcursorImages)]
+    lib.XcursorFilenameSaveImages.restype = C.c_int
+    lib.XcursorFilenameLoadAllImages.argtypes = [C.c_char_p]
+    lib.XcursorFilenameLoadAllImages.restype = C.POINTER(XcursorImages)
+    return lib
+
+def render(source, size, text=None):
+    """Renders an SVG file, or SVG text when given."""
+    command = ['rsvg-convert', '--width', str(size), '--height', str(size)]
+    png = subprocess.run(command + ([] if text is not None else [str(source)]), input=text.encode() if text is not None else None,
+                         capture_output=True, check=True).stdout
+    return Image.open(io.BytesIO(png)).convert('RGBA')
+
+def generator(name):
+    """An animation's frame(t) function, from a Python file beside the SVGs."""
+    spec = importlib.util.spec_from_file_location(Path(name).stem.replace('-', '_'), SOURCE / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.frame
+
+def frames_for(config, sizes):
+    """(size, bitmap, hotspot, delay) for each size, and each frame of an animation."""
+    animation = config.get('animation')
+    if not animation:
+        return [(size, render(SOURCE / config['source'], size), hotspot_at(config['hotspot'], size), 0) for size in sizes]
+    frame = generator(animation['generator'])
+    texts = [frame(index / animation['frames']) for index in range(animation['frames'])]
+    return [(size, render(None, size, text), hotspot_at(config['hotspot'], size), animation['delay']) for size in sizes for text in texts]
+
+def hotspot_at(hotspot, size):
+    return tuple(max(0, min(size - 1, int(value * size / 24 + .5))) for value in hotspot)
+
+def compile_cursor(lib, destination, frames):
+    images = lib.XcursorImagesCreate(len(frames))
+    if not images: raise MemoryError('Could not allocate cursor images')
+    try:
+        for size, bitmap, hotspot, delay in frames:
+            image = lib.XcursorImageCreate(bitmap.width, bitmap.height)
+            if not image: raise MemoryError('Could not allocate cursor image')
+            images.contents.images[images.contents.nimage] = image
+            images.contents.nimage += 1
+            image.contents.size = size
+            image.contents.xhot, image.contents.yhot = hotspot
+            image.contents.delay = delay
+            pixels = bitmap.get_flattened_data() if hasattr(bitmap, "get_flattened_data") else bitmap.getdata()
+            for index, (red, green, blue, alpha) in enumerate(pixels):
+                # Xcursor uses premultiplied ARGB, including antialiased edges.
+                image.contents.pixels[index] = (alpha << 24) | ((red * alpha // 255) << 16) | ((green * alpha // 255) << 8) | (blue * alpha // 255)
+        if not lib.XcursorFilenameSaveImages(str(destination).encode(), images):
+            raise RuntimeError(f'Failed to save {destination}')
+    finally:
+        lib.XcursorImagesDestroy(images)
+
+def validate_cursor(lib, path, sizes, hotspot, count=1):
+    loaded = lib.XcursorFilenameLoadAllImages(str(path).encode())
+    if not loaded: raise RuntimeError(f'libXcursor could not read {path}')
+    try:
+        actual = []
+        for index in range(loaded.contents.nimage):
+            frame = loaded.contents.images[index].contents
+            actual.append(frame.size)
+            if (frame.width, frame.height) != (frame.size, frame.size) or (frame.xhot, frame.yhot) != hotspot_at(hotspot, frame.size):
+                raise RuntimeError(f'Invalid dimensions or hotspot in {path}')
+        expected = [size for size in sizes for _ in range(count)]
+        if actual != expected: raise RuntimeError(f'Incorrect size set in {path}: {actual}')
+    finally:
+        lib.XcursorImagesDestroy(loaded)
+
+def build_theme(lib, output, manifest, sizes, comment):
+    theme = output / manifest['name']
+    cursors = theme / 'cursors'
+    cursors.mkdir(parents=True, exist_ok=True)
+    for name, config in manifest['cursors'].items():
+        frames = frames_for(config, sizes)
+        destination = cursors / name
+        if destination.is_symlink(): destination.unlink()
+        compile_cursor(lib, destination, frames)
+        validate_cursor(lib, destination, sizes, config['hotspot'], config.get('animation', {}).get('frames', 1))
+        for alias in config['aliases']:
+            target = cursors / alias
+            if target.exists() or target.is_symlink(): target.unlink()
+            target.symlink_to(name)
+    (theme / 'index.theme').write_text('[Icon Theme]\nName=' + manifest['displayName'] + '\nComment=' + comment + '\nInherits=' + manifest['inherits'] + '\n')
+    (theme / 'cursor.theme').write_text('[Icon Theme]\nInherits=' + manifest['name'] + '\n')
+    return theme
+
+def build(output):
+    if not shutil.which('rsvg-convert'): raise RuntimeError('rsvg-convert (librsvg) is required.')
+    manifest = json.loads((SOURCE / 'theme.json').read_text())
+    lib = xcursor_library()
+    # Variants, such as the magic pointer's, override a few cursors and
+    # inherit the rest.
+    for variant in manifest.get('variants', []):
+        print(build_theme(lib, output, variant, manifest['sizes'], variant.get('comment', '')))
+    theme = output / manifest['name']
+    cursors = theme / 'cursors'
+    cursors.mkdir(parents=True, exist_ok=True)
+    for name, config in manifest['cursors'].items():
+        frames = frames_for(config, manifest['sizes'])
+        destination = cursors / name
+        if destination.is_symlink(): destination.unlink()
+        compile_cursor(lib, destination, frames)
+        validate_cursor(lib, destination, manifest['sizes'], config['hotspot'], config.get('animation', {}).get('frames', 1))
+        for alias in config['aliases']:
+            target = cursors / alias
+            if target.exists() or target.is_symlink(): target.unlink()
+            target.symlink_to(name)
+    (theme / 'index.theme').write_text('[Icon Theme]\nName=' + manifest['displayName'] + '\nComment=Alvarium cursors, built from the original SVG artwork\nInherits=' + manifest['inherits'] + '\n')
+    (theme / 'cursor.theme').write_text('[Icon Theme]\nInherits=' + manifest['name'] + '\n')
+    archive = output / (manifest['name'] + '.tar.gz')
+    with tarfile.open(archive, 'w:gz') as bundle:
+        bundle.add(theme, arcname=theme.name)
+    # A preview of the unmodified SVG designs on light and dark surfaces.
+    preview = Image.new('RGB', (720, 250), '#f6f4fa')
+    draw = ImageDraw.Draw(preview)
+    draw.rectangle((0, 125, 720, 250), fill='#1a1c1e')
+    for index, (name, config) in enumerate(manifest['cursors'].items()):
+        bitmap = render(SOURCE / config['source'], 72)
+        for y in (10, 135):
+            preview.paste(bitmap, (index * 144 + 36, y), bitmap)
+            draw.text((index * 144 + 24, y + 82), name, fill='#1a1c1e' if y == 10 else '#f6f4fa')
+    preview.save(output / 'preview.png')
+    print(theme)
+    print(archive)
+    return theme
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=SOURCE / 'build')
+    args = parser.parse_args()
+    try: build(args.output.resolve())
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, f'{error}\n')

@@ -1,0 +1,55 @@
+singleton Units 1.0 Units.qml
+singleton NowPlaying 1.0 NowPlaying.qml
+singleton ToolTipStyle 1.0 ToolTipStyle.qml
+singleton WindowIconOverrides 1.0 WindowIconOverrides.qml
+singleton Motion 1.0 Motion.qml
+singleton TopBarRegistry 1.0 TopBarRegistry.qml
+singleton TopBarWindowState 1.0 TopBarWindowState.qml
+singleton LockScreenStyle 1.0 LockScreenStyle.qml
+singleton ScreenRecording 1.0 ScreenRecording.qml
+singleton ScreenshotState 1.0 ScreenshotState.qml
+singleton NotificationCenter 1.0 NotificationCenter.qml
+singleton PanelEffects 1.0 PanelEffects.qml
+singleton MicrophoneActivity 1.0 MicrophoneActivity.qml
+singleton Colors 1.0 Colors.qml
+singleton ColorSettings 1.0 ColorSettings.qml
+singleton PowerActions 1.0 PowerActions.qml
+singleton ElevationStyle 1.0 ElevationStyle.qml
+singleton ShelfStyle 1.0 ShelfStyle.qml
+singleton ShellSettings 1.0 ShellSettings.qml
+singleton Casting 1.0 Casting.qml
+singleton Typography 1.0 Typography.qml
+singleton MaterialSymbols 1.0 MaterialSymbols.qml
+singleton WorkspacePreviews 1.0 WorkspacePreviews.qml
+singleton NightLight 1.0 NightLight.qml
+singleton Weather 1.0 Weather.qml
+singleton CalendarEvents 1.0 CalendarEvents.qml
+singleton RecentFiles 1.0 RecentFiles.qml
+singleton DesktopStyle 1.0 DesktopStyle.qml
+singleton Spacing 1.0 Spacing.qml
+singleton StateLayer 1.0 StateLayer.qml
+TypeStyle 1.0 TypeStyle.qml
+singleton ShapeStyle 1.0 ShapeStyle.qml
+
+singleton KDEConnect 1.0 KDEConnect.qml
+
+singleton QuickSettingsStyle 1.0 QuickSettingsStyle.qml
+
+singleton Timers 1.0 Timers.qml
+singleton SystemSounds 1.0 SystemSounds.qml
+singleton ClipboardHistory 1.0 ClipboardHistory.qml
+
+singleton KidsStyle 1.0 KidsStyle.qml
+
+singleton ScreensaverPhotos 1.0 ScreensaverPhotos.qml
+singleton IdleControl 1.0 IdleControl.qml
+
+singleton AssistStyle 1.0 AssistStyle.qml
+
+singleton AssistService 1.0 AssistService.qml
+singleton Assistant 1.0 Assistant.qml
+singleton MagicPointerState 1.0 MagicPointerState.qml
+singleton MuseCall 1.0 MuseCall.qml
+singleton MuseAvatar 1.0 MuseAvatar.qml
+singleton MuseChat 1.0 MuseChat.qml
+singleton Lyrics 1.0 Lyrics.qml

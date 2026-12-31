@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Renders Alvarium's default profile photos into assets/avatars/: small flat
+illustrations in bold colors, built from the Material shapes in
+assets/shapes and the Alvarium owl, on a round background with a fine grain.
+The installer offers them on its "You" step.
+
+    scripts/render-default-avatars
+
+Needs rsvg-convert (librsvg). Edit SCENES and run it again to change them.
+Everything is drawn in a 100 x 100 box.
+"""
+import math
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SHAPES = ROOT / 'assets/shapes'
+OWL = ROOT / 'assets/icons/alvarium-owl.svg'
+OUT = ROOT / 'assets/avatars'
+SIZE = 512
+
+
+def path_of(name):
+    text = (SHAPES / f'{name}.svg').read_text()
+    paths = re.findall(r'\sd="([^"]+)"', text)
+    if not paths:
+        sys.exit(f'No path in {name}.svg')
+    return ' '.join(paths)
+
+
+def shape(name, color, size, x=50, y=50, rotation=0, stretch=1.0):
+    """A Material shape, `size` wide, centred on x, y."""
+    scale = size / 100
+    return (f'<g transform="translate({x} {y}) rotate({rotation}) scale({scale * stretch} {scale}) translate(-50 -50)">'
+            f'<path fill="{color}" d="{path_of(name)}"/></g>')
+
+
+def circle(color, r, x=50, y=50, extra=''):
+    return f'<circle cx="{x}" cy="{y}" r="{r}" fill="{color}" {extra}/>'
+
+
+def owl(color, size, x=50, y=50, rotation=0):
+    d = ' '.join(re.findall(r'\sd="([^"]+)"', OWL.read_text(), re.S)).replace('\n', ' ')
+    scale = size / 24
+    return (f'<g transform="translate({x} {y}) rotate({rotation}) scale({scale}) translate(-12 -12)">'
+            f'<path fill="{color}" fill-rule="evenodd" d="{d}"/></g>')
+
+
+def wave(color, y, height, amplitude=4, waves=3, phase=0):
+    """A band across the circle with a wavy top edge."""
+    points = []
+    for step in range(0, 101, 2):
+        top = y + amplitude * math.sin((step / 100 * waves + phase) * 2 * math.pi)
+        points.append(f'{step} {top:.2f}')
+    return f'<path fill="{color}" d="M -2 {y + height} L {" L ".join(points)} L 102 {y + height} Z"/>'
+
+
+def stars(color, spots):
+    return ''.join(shape('soft-burst' if size > 5 else 'circle', color, size, x, y, rotation) for x, y, size, rotation in spots)
+
+
+# name: (background, drawing)
+SCENES = {
+    # The Alvarium owl, perched, under a moon.
+    'owl': ('#1f6f5f', [circle('#f6e7a8', 12, 74, 26), shape('pill', '#0f4a3f', 80, 50, 102, 90, 0.9), owl('#fffaf0', 46, 46, 52)]),
+    # A ringed planet with a few stars.
+    'planet': ('#1d2147', [stars('#fff3c4', [(20, 24, 9, 10), (80, 74, 6, 0), (27, 78, 3, 0), (76, 20, 3, 0)]),
+                           circle('#ff7a59', 21), '<clipPath id="ball"><circle cx="50" cy="50" r="21"/></clipPath><g clip-path="url(#ball)">',
+                           wave('#ffb38a', 44, 5, 1.5, 2), wave('#d9503a', 55, 4, 1.5, 2, 0.5), '</g>',
+                           '<ellipse cx="50" cy="52" rx="36" ry="8" fill="none" stroke="#f3eaff" stroke-width="3.2" transform="rotate(-18 50 52)"/>']),
+    # Three flowers in a bunch.
+    'bouquet': ('#f2c94c', ['<path d="M 50 86 L 32 46 M 50 86 L 50 40 M 50 86 L 68 46" stroke="#2f6b3a" stroke-width="3" fill="none" stroke-linecap="round"/>',
+                            shape('flower', '#e8453c', 26, 30, 40, 10), circle('#fff4d6', 4, 30, 40),
+                            shape('flower', '#ffffff', 28, 51, 30, 0), circle('#e8453c', 4, 51, 30),
+                            shape('flower', '#e8453c', 24, 71, 42, 20), circle('#fff4d6', 4, 71, 42)]),
+    # Layers of sea.
+    'waves': ('#bde4ff', [circle('#fff2b3', 11, 68, 28), wave('#4c8dff', 46, 60, 4, 2.5), wave('#2a5bd7', 58, 50, 4, 2.5, 0.35),
+                          wave('#1b3a8f', 70, 40, 4, 2.5, 0.7)]),
+    # A cat, made of a cookie and two triangles.
+    'cat': ('#ff8fb1', [shape('triangle', '#2b2233', 26, 30, 30, -18), shape('triangle', '#2b2233', 26, 70, 30, 18),
+                        shape('9-sided-cookie', '#2b2233', 58, 50, 56), circle('#fff3c4', 5, 39, 54), circle('#fff3c4', 5, 61, 54),
+                        shape('heart', '#ff8fb1', 9, 50, 65, 180)]),
+    # A sprig of berries.
+    'berries': ('#fde2e4', ['<path d="M 28 24 Q 46 30 50 52" stroke="#2f6b3a" stroke-width="3" fill="none" stroke-linecap="round"/>',
+                            shape('4-leaf-clover', '#3a9d5d', 22, 26, 26, 30, 0.6),
+                            circle('#3b47c9', 13, 44, 58), circle('#5a67f2', 12, 63, 50), circle('#2a338f', 11, 56, 72),
+                            shape('4-sided-cookie', '#1b1f5c', 6, 63, 46, 0)]),
+    # A night sky.
+    'night': ('#121433', [stars('#ffffff', [(62, 40, 26, 8), (30, 28, 8, 0), (76, 72, 10, 20), (28, 66, 5, 0), (46, 82, 3, 0), (80, 22, 3, 0)]),
+                          '<path d="M 30 28 L 62 40 L 76 72" stroke="#ffffff" stroke-opacity="0.45" stroke-width="0.8" fill="none"/>']),
+    # A lemon slice.
+    'citrus': ('#3e6b4f', [circle('#ffe14d', 30), circle('#fff6a8', 25), *[shape('pill', '#ffe14d', 22, 50 + 11 * math.cos(math.radians(a)), 50 + 11 * math.sin(math.radians(a)), a + 90, 0.45) for a in range(0, 360, 45)],
+                           circle('#fff6a8', 4)]),
+    # Stacked hills at sunset.
+    'hills': ('#ffb36b', [shape('sunny', '#fff1c1', 30, 64, 34, 12), shape('arch', '#e5533d', 90, 28, 86, 0, 1.0),
+                          shape('arch', '#a63a50', 80, 74, 92, 0, 1.0), shape('arch', '#5b2149', 100, 46, 112, 0, 1.4)]),
+    # A butterfly from two hearts.
+    'butterfly': ('#c7b8f5', [shape('heart', '#ff7a1a', 36, 34, 40, -120), shape('heart', '#ff7a1a', 36, 66, 40, 120),
+                              shape('heart', '#ffa24d', 24, 39, 63, -55), shape('heart', '#ffa24d', 24, 61, 63, 55),
+                              shape('pill', '#3b2a1e', 34, 50, 52, 0, 0.3),
+                              '<path d="M 49 32 Q 45 22 40 20 M 51 32 Q 55 22 60 20" stroke="#3b2a1e" stroke-width="1.6" fill="none" stroke-linecap="round"/>']),
+    # Folded paper in two blues.
+    'folds': ('#e8453c', [*[shape('pill', color, 60, 30 + i * 12, 50, 0, 0.32) for i, color in enumerate(['#1b3a8f', '#2a5bd7', '#4c8dff', '#8fc1ff', '#d6ebff'])]]),
+    # A gem on velvet.
+    'gem': ('#6a1b4d', [shape('gem', '#36d1c4', 54, 50, 52, 0), shape('gem', '#9af5ea', 30, 44, 44, 0), circle('#ffffff', 2.5, 38, 36)]),
+}
+
+GRAIN = ('<filter id="grain" x="0" y="0" width="100%" height="100%">'
+         '<feTurbulence type="fractalNoise" baseFrequency="1.6" numOctaves="2" seed="7" stitchTiles="stitch"/>'
+         '<feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0.22 0"/></filter>')
+
+
+def svg(background, drawing):
+    return '\n'.join([
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="{SIZE}" height="{SIZE}">',
+        f'<defs><clipPath id="disc"><circle cx="50" cy="50" r="50"/></clipPath>{GRAIN}</defs>',
+        '<g clip-path="url(#disc)">',
+        f'<rect width="100" height="100" fill="{background}"/>',
+        *drawing,
+        '<rect width="100" height="100" filter="url(#grain)"/>',
+        '</g>',
+        '</svg>',
+    ]) + '\n'
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    for old in OUT.glob('*'):
+        if old.stem not in SCENES:
+            old.unlink()
+    for name, (background, drawing) in SCENES.items():
+        source = OUT / f'{name}.svg'
+        source.write_text(svg(background, drawing))
+        subprocess.run(['rsvg-convert', '-w', str(SIZE), '-h', str(SIZE), '-o', str(OUT / f'{name}.png'), str(source)], check=True)
+        print(OUT / f'{name}.png')
+
+
+if __name__ == '__main__':
+    main()

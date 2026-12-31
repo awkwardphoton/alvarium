@@ -1,0 +1,125 @@
+#!/usr/bin/python3 -I
+"""Refresh the installed Alvarium SDDM theme's appearance data. Runs as root.
+
+Reads one JSON object on stdin:
+    {"schemes": {"light": {...}, "dark": {...}}, "mode": "light"|"dark",
+     "clockScale": 0.5-3, "wallpaper": "<base64 PNG/JPEG>" | null}
+It never reads the caller's files and never touches QML code: it writes only
+Palette.js (hex colors only), the mode line of Theme.qml, theme.conf and
+wallpaper.png, each validated and replaced atomically.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import tempfile
+
+THEME = '/usr/share/sddm/themes/alvarium'
+MAX_INPUT = 48 * 1024 * 1024
+MAX_WALLPAPER = 32 * 1024 * 1024
+ROLE = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
+HEX = re.compile(r'^#[0-9a-fA-F]{6}$')
+MODE_LINE = re.compile(r'property string mode: "(light|dark)"')
+
+
+def fail(message):
+    print('alvarium-sddm-sync: ' + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def write(directory, name, data):
+    path = os.path.join(directory, name)
+    if os.path.islink(path):
+        fail(name + ' is a symlink')
+    descriptor, temporary = tempfile.mkstemp(prefix='.sync-', dir=directory)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(data)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def clean_scheme(scheme):
+    if not isinstance(scheme, dict):
+        fail('scheme is not an object')
+    roles = {key: value.lower() for key, value in scheme.items()
+             if isinstance(key, str) and ROLE.match(key) and isinstance(value, str) and HEX.match(value)}
+    for required in ('surface', 'on_surface', 'primary', 'on_primary', 'scrim'):
+        if required not in roles:
+            fail('scheme is missing ' + required)
+    return roles
+
+
+def main():
+    theme = THEME
+    # A different target is for tests only, and never when running as root.
+    if len(sys.argv) == 3 and sys.argv[1] == '--theme-dir' and os.geteuid() != 0:
+        theme = sys.argv[2]
+    elif len(sys.argv) != 1:
+        fail('takes no arguments')
+    styles = os.path.join(theme, 'modules', 'login', 'styles')
+    if not os.path.isdir(styles) or os.path.islink(theme):
+        fail('Alvarium SDDM theme is not installed at ' + theme)
+
+    raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        fail('input too large')
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        fail('input is not JSON')
+    if not isinstance(data, dict):
+        fail('input is not an object')
+
+    schemes = data.get('schemes')
+    if not isinstance(schemes, dict):
+        fail('schemes missing')
+    palette = {'light': clean_scheme(schemes.get('light')), 'dark': clean_scheme(schemes.get('dark'))}
+
+    mode = data.get('mode')
+    if mode not in ('light', 'dark'):
+        fail('mode must be light or dark')
+
+    scale = data.get('clockScale')
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 0.5 <= scale <= 3:
+        fail('clockScale must be between 0.5 and 3')
+
+    wallpaper = None
+    if data.get('wallpaper') is not None:
+        if not isinstance(data['wallpaper'], str):
+            fail('wallpaper must be base64 text')
+        try:
+            wallpaper = base64.b64decode(data['wallpaper'], validate=True)
+        except ValueError:
+            fail('wallpaper is not valid base64')
+        if len(wallpaper) > MAX_WALLPAPER:
+            fail('wallpaper too large')
+        if not (wallpaper.startswith(b'\x89PNG\r\n\x1a\n') or wallpaper.startswith(b'\xff\xd8\xff')):
+            fail('wallpaper must be a PNG or JPEG image')
+
+    # Check every target before writing anything, so a refusal leaves no partial update.
+    for directory, name in ((styles, 'Palette.js'), (styles, 'Theme.qml'), (theme, 'wallpaper.png'), (theme, 'theme.conf')):
+        if os.path.islink(os.path.join(directory, name)):
+            fail(name + ' is a symlink')
+    theme_qml = os.path.join(styles, 'Theme.qml')
+    with open(theme_qml, encoding='utf-8') as stream:
+        source = stream.read()
+    if len(MODE_LINE.findall(source)) != 1:
+        fail('Theme.qml has no single mode line')
+
+    write(styles, 'Palette.js', ('var schemes = ' + json.dumps(palette, sort_keys=True) + ';\n').encode())
+    write(styles, 'Theme.qml', MODE_LINE.sub('property string mode: "' + mode + '"', source).encode())
+    if wallpaper is not None:
+        write(theme, 'wallpaper.png', wallpaper)
+    has_wallpaper = wallpaper is not None or os.path.isfile(os.path.join(theme, 'wallpaper.png'))
+    conf = '[General]\nWallpaper=' + ('wallpaper.png' if has_wallpaper else '') + '\nAvatar=\nClockScale=' + repr(float(scale)) + '\n'
+    write(theme, 'theme.conf', conf.encode())
+    print('Updated the Alvarium login screen.')
+
+
+if __name__ == '__main__':
+    main()

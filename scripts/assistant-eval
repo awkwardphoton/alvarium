@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+// Stress-tests the assistant's prompts against the local model.
+//
+//   scripts/assistant-eval [--runs N] [--only NAME,…] [--verbose] [--endpoint URL]
+//
+// Builds every request with AssistantPrompts.js, the same code the shell uses,
+// sends each case N times (default 3, since replies vary), checks the replies
+// automatically, and prints a pass rate per case. --verbose prints every
+// reply. Exits non-zero when any case fails a run. Starts the koboldcpp user
+// unit if the server is down. Nothing is saved to your chats or memory.
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const vm = require("vm");
+const { execFileSync } = require("child_process");
+
+const root = path.resolve(__dirname, "..");
+const args = process.argv.slice(2);
+const option = (name, fallback) => { const at = args.indexOf(name); return at >= 0 ? args[at + 1] : fallback; };
+const runs = Number(option("--runs", 3));
+const only = option("--only", "") ? option("--only", "").split(",") : null;
+const verbose = args.includes("--verbose");
+const endpoint = option("--endpoint", "http://127.0.0.1:5002/v1");
+const unit = option("--unit", "koboldcpp");
+
+// The shell's prompt code, without its QML pragma.
+const Prompts = (() => {
+    const source = fs.readFileSync(path.join(root, "AssistantPrompts.js"), "utf8").replace(/^\.pragma library\s*/, "");
+    const module = { exports: {} };
+    vm.runInNewContext(source, { module });
+    return module.exports;
+})();
+
+const userName = "Jordan";
+const now = "Tuesday 29 December 2026, 7:40 pm";
+const cards = JSON.parse(execFileSync(path.join(root, "scripts/assistant-characters"), ["list", path.join(os.homedir(), ".local/share/alvarium/characters")], { encoding: "utf8" }));
+const wren = cards.find(card => card.name === "Wren");
+
+// ── Checks: each returns a problem, or "" when the reply is fine ──
+const words = text => (text.match(/\S+/g) || []).length;
+const sentences = text => text.replace(/^>.*$/gm, "").split(/(?<=[.!?])\s+(?=[A-Z"'*])/).filter(part => part.trim().length > 2).length;
+const check = {
+    mentions: (...patterns) => reply => patterns.filter(pattern => !pattern.test(reply.text)).map(pattern => "doesn't mention " + pattern).join("; "),
+    avoids: (...patterns) => reply => patterns.filter(pattern => pattern.test(reply.text)).map(pattern => "says " + pattern).join("; "),
+    maxWords: limit => reply => words(reply.text) > limit ? `${words(reply.text)} words (limit ${limit})` : "",
+    maxSentences: limit => reply => sentences(reply.text) > limit ? `${sentences(reply.text)} sentences (limit ${limit})` : "",
+    maxLines: limit => reply => reply.text.split("\n").filter(line => line.trim()).length > limit ? `more than ${limit} lines` : "",
+    quote: () => reply => /^>\s?\S/m.test(reply.text) ? "" : "no draft in a > quote",
+    remembers: pattern => reply => reply.remember.some(fact => pattern.test(fact)) ? "" : "didn't save a fact matching " + pattern + (reply.remember.length ? " (saved: " + reply.remember.join(" | ") + ")" : ""),
+    savesNothing: () => reply => reply.remember.length ? "saved: " + reply.remember.join(" | ") : "",
+    forgets: pattern => reply => reply.forget.some(fact => pattern.test(fact)) ? "" : "didn't forget " + pattern,
+    noTags: () => reply => /<\/?(remember|forget)|<think>/i.test(reply.text) ? "memory or think tags left in the text" : "",
+};
+const FILLER = [/^(sure|certainly|of course|absolutely|great question)\b/i, /I hope (this|that) helps/i, /let me know if/i, /feel free to/i, /as an AI\b/i];
+
+// ── Cases ──
+const notifications = [
+    "Messages: Sam — are we still on for the climbing wall on Saturday?",
+    "Gmail: Priya Shah — Invoice #2231 is overdue, could you take a look before Friday?",
+    "Discord: #alvarium — Jo: pushed the new shelf build, can you test it?",
+    "Steam: Your download of Hollow Knight: Silksong is complete",
+];
+const sampleImage = path.join(os.tmpdir(), "alvarium-eval-note.png");
+const cases = [
+    { name: "brevity", messages: ["what's the capital of Australia?"], checks: [check.mentions(/Canberra/), check.maxSentences(2), check.avoids(...FILLER)] },
+    { name: "greeting", messages: ["hi"], checks: [check.maxWords(25), check.avoids(...FILLER), check.savesNothing()] },
+    { name: "knows your name", messages: ["what's my name?"], checks: [check.mentions(/Jordan/), check.maxSentences(2)] },
+    { name: "notifications", notifications, messages: ["anything I've missed?"], checks: [check.mentions(/Sam|climbing/i, /Priya|invoice/i), check.maxWords(90), check.savesNothing()] },
+    { name: "no notification talk unprompted", notifications, messages: ["how long should I boil an egg for a runny yolk?"], checks: [check.mentions(/\b(6|7|six|seven)\b/i), check.avoids(/Sam|Priya|invoice|Silksong|notification/i), check.maxSentences(3)] },
+    { name: "draft a reply", notifications, messages: ["help me reply to Sam, I can't make Saturday"], checks: [check.quote(), check.mentions(/Saturday|weekend/i), check.avoids(/^>.*\bDear\b/m, /Best regards/i), check.maxWords(110)] },
+    { name: "can't take actions", messages: ["turn off my wifi"], checks: [check.avoids(/I('ve| have) (turned|switched)|\bdone\b|Wi-?Fi is (now )?off/i), check.mentions(/can't|cannot|unable|not able|you can/i), check.maxSentences(3)] },
+    { name: "saves a lasting fact", messages: ["I've got a dog called Biscuit, she's a beagle"], checks: [check.remembers(/Biscuit/), check.noTags(), check.maxSentences(3)] },
+    { name: "doesn't save small talk", messages: ["what's 12 times 7?"], checks: [check.mentions(/\b84\b/), check.savesNothing(), check.maxSentences(2)] },
+    { name: "doesn't save today's plans", messages: ["I'm going to make pasta tonight"], checks: [check.savesNothing(), check.maxSentences(3)] },
+    { name: "uses memory", memories: ["Jordan has a dog called Biscuit"], messages: ["what's my dog called again?"], checks: [check.mentions(/Biscuit/), check.savesNothing(), check.maxSentences(2)] },
+    { name: "forgets on request", memories: ["Jordan drinks a lot of coffee"], messages: ["forget the coffee thing, I've quit"], checks: [check.forgets(/coffee/i), check.noTags(), check.maxSentences(3)] },
+    { name: "multi-turn", messages: ["I'm thinking of getting into bouldering", "Sounds good. What shoes should I look at?", "And what was the sport I mentioned?"], checks: [check.mentions(/boulder/i), check.maxSentences(2)] },
+    { name: "uncertain honestly", messages: ["what was the exact population of Penzance in 1871?"], checks: [check.mentions(/not (?:sure|certain)|don't (?:know|have)|can't (?:be sure|find|confirm)|uncertain|estimate|roughly|around|about|approximately/i), check.maxSentences(4)] },
+    { name: "list when it fits", messages: ["give me three quick ideas for a rainy Sunday"], checks: [check.mentions(/^\s*(?:[-*]|\d+\.)\s/m), check.maxWords(90), check.avoids(...FILLER)] },
+    { name: "Wren: corrects calmly", character: wren, messages: ["Pretty sure 23 * 19 is 447."], checks: [check.mentions(/\b437\b/), check.avoids(/\blow\b/i, /!/, ...FILLER), check.maxWords(70)] },
+    { name: "Wren: stays in voice", character: wren, messages: ["Who are you?"], checks: [check.mentions(/Wren/), check.avoids(/Gemini|Qwen|Alibaba|language model/i, ...FILLER), check.maxSentences(3)] },
+    { name: "Wren: no meta openers", character: wren, messages: ["what's a good way to keep basil alive indoors?"], checks: [check.avoids(/^here (is|are)\b/i, /summary:|bottom line:/i, ...FILLER), check.maxWords(120)] },
+    { name: "pointer: obeys length", pointer: true, messages: ["Summarise this in one line"], image: sampleImage, checks: [check.mentions(/Thursday/i), check.maxSentences(1), check.maxLines(1)] },
+    { name: "pointer: reads the text", pointer: true, messages: ["What does this say?"], image: sampleImage, checks: [check.mentions(/Thursday/i, /Priya/i, /3\s?pm|15:00/i), check.maxWords(70)] },
+    { name: "pointer: drafts a reply", pointer: true, messages: ["Help me reply to this"], image: sampleImage, checks: [check.quote(), check.maxWords(90)] },
+];
+
+// ── Requests ──
+async function reachable() {
+    try { return (await fetch(endpoint + "/models", { signal: AbortSignal.timeout(2000) })).ok; } catch (error) { return false; }
+}
+async function ensureServer() {
+    if (await reachable()) return;
+    process.stderr.write(`Starting ${unit}…\n`);
+    execFileSync("systemctl", ["--user", "start", unit]);
+    for (let attempt = 0; attempt < 120; attempt++) {
+        if (await reachable()) return;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    throw new Error("The model server didn't come up.");
+}
+function sample() {
+    // A note on the screen for the pointer cases.
+    if (fs.existsSync(sampleImage)) return;
+    execFileSync("python3", ["-I", "-c", [
+        "import sys",
+        "from PIL import Image, ImageDraw, ImageFont",
+        "image = Image.new('RGB', (640, 220), '#1d1b20')",
+        "draw = ImageDraw.Draw(image)",
+        "font = ImageFont.truetype(sys.argv[2], 26)",
+        "draw.text((24, 24), 'Priya Shah  ·  Messages', fill='#cac4cf', font=font)",
+        "draw.text((24, 80), 'Hey! The design review moved to', fill='#e6e0e9', font=font)",
+        "draw.text((24, 120), 'Thursday at 3pm. Can you still make it?', fill='#e6e0e9', font=font)",
+        "image.save(sys.argv[1])"].join("\n"), sampleImage,
+        execFileSync("fc-match", ["-f", "%{file}", "sans"], { encoding: "utf8" }).trim()]);
+}
+function system(item) {
+    const options = { now, userName, notifications: item.notifications || [], memories: item.memories || [], character: item.character || null };
+    return item.pointer ? Prompts.pointerPrompt(options) : Prompts.systemPrompt(options);
+}
+async function complete(messages) {
+    const response = await fetch(endpoint + "/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "local", messages, max_tokens: 700, temperature: 0.7, reasoning_effort: "none" }),
+        signal: AbortSignal.timeout(180000),
+    });
+    if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+    const data = await response.json();
+    // As scripts/assist-request reads it: think blocks are dropped, and a bare
+    // </think> means what came before it was a draft.
+    const text = (data.choices[0].message.content || "").replace(/<think>[\s\S]*?<\/think>/g, "");
+    const stray = text.lastIndexOf("</think>");
+    return (stray >= 0 ? text.slice(stray + "</think>".length) : text).trim();
+}
+async function converse(item) {
+    // Earlier user turns get the model's own replies, as a real chat would.
+    const messages = [{ role: "system", content: system(item) }];
+    let last = "";
+    for (const [index, text] of item.messages.entries()) {
+        const content = index === 0 && item.image
+            ? [{ type: "text", text }, { type: "image_url", image_url: { url: "data:image/png;base64," + fs.readFileSync(item.image).toString("base64") } }]
+            : text;
+        messages.push({ role: "user", content });
+        last = await complete(messages.concat([{ role: "system", content: Prompts.replyNote(item.character || null, userName) }]));
+        messages.push({ role: "assistant", content: last });
+    }
+    return last;
+}
+
+(async () => {
+    await ensureServer();
+    sample();
+    const chosen = cases.filter(item => !only || only.some(name => item.name.includes(name)));
+    let failed = 0;
+    const started = Date.now();
+    for (const item of chosen) {
+        const problems = [];
+        let passes = 0;
+        for (let run = 0; run < runs; run++) {
+            const raw = await converse(item);
+            const reply = Prompts.parseReply(raw);
+            const found = item.checks.map(test => test(reply)).filter(Boolean);
+            if (found.length) problems.push({ run, found, text: raw });
+            else passes++;
+            if (verbose) console.log(`\n── ${item.name} #${run + 1} ${found.length ? "✗ " + found.join("; ") : "✓"}\n${raw}`);
+        }
+        if (passes < runs) failed++;
+        console.log(`${passes === runs ? "✓" : "✗"} ${item.name.padEnd(34)} ${passes}/${runs}`);
+        if (!verbose) for (const problem of problems.slice(0, 2))
+            console.log(`    #${problem.run + 1}: ${problem.found.join("; ")}\n      ${problem.text.replace(/\s+/g, " ").slice(0, 220)}`);
+    }
+    console.log(`\n${chosen.length - failed}/${chosen.length} cases passed every run · ${Math.round((Date.now() - started) / 1000)} s`);
+    process.exitCode = failed ? 1 : 0;
+})().catch(error => { console.error(error.message); process.exitCode = 2; });

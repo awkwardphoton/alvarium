@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Read wallpaper paths from awww's query or saved per-output cache."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+wallpapers = {}
+cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "awww"
+if cache.exists():
+    for entry in sorted(cache.glob("*/*"), key=lambda path: path.stat().st_mtime):
+        if not entry.is_file():
+            continue
+        try:
+            path = entry.read_bytes().split(b"\0")[-1].decode("utf-8")
+            if Path(path).is_file():
+                wallpapers[entry.name] = Path(path).as_uri()
+        except (OSError, UnicodeError, ValueError):
+            pass
+if shutil.which("awww"):
+    try:
+        result = subprocess.run(["awww", "query"], capture_output=True, text=True, timeout=1)
+        for line in result.stdout.splitlines():
+            output = line.split(":", 1)[0]
+            if "image: " in line:
+                path = Path(line.split("image: ", 1)[1].strip())
+                if path.is_file():
+                    wallpapers[output] = path.as_uri()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+print(json.dumps(wallpapers))

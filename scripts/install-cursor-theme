@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Build and install Alvarium Cursors for this user without changing the active theme."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--prefix', type=Path, default=Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'icons')
+args = parser.parse_args()
+subprocess.run([str(root / 'scripts/build-cursor-theme')], check=True)
+# Alvarium-Cursors and its variants, such as Alvarium-Cursors-Magic.
+for source in sorted((root / 'assets/cursor/build').glob('Alvarium-Cursors*/')):
+    destination = args.prefix.expanduser().resolve() / source.name
+    if destination.is_symlink():
+        parser.exit(1, f'Refusing to overwrite symlink: {destination}\n')
+    if destination == source:
+        parser.exit(1, 'Installation destination must differ from the build directory.\n')
+    # Aliases are symlinks, which copytree won't replace: clear the old ones.
+    for alias in (source / 'cursors').iterdir():
+        old = destination / 'cursors' / alias.name
+        if alias.is_symlink() and (old.is_symlink() or old.exists()): old.unlink()
+    shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
+    print(f'Installed: {destination}')
+print('Theme name: Alvarium-Cursors')
+print('Select Alvarium Cursors in your cursor-theme settings to activate it.')

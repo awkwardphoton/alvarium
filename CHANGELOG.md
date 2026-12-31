@@ -1,0 +1,18 @@
+# Changelog
+
+Each release is a tag on `main` (v1.0, v1.1, …) named after a plant, in
+alphabetical order. `scripts/release` takes a version's notes from its section
+here for the GitHub release, which also carries the install ISO.
+
+## Alvarium 1.0 · Aloe
+
+The first public release, after the rename from Strix.
+
+- A Material 3 Expressive desktop shell for Hyprland: top bar, shelf, Quick
+  Settings, notifications, lock and login screens, and colors from your wallpaper.
+- Its own apps: Files, Music, Player, Studio, Jellyfin, Kids Space and the Muse
+  assistant.
+- An install ISO that sets up Arch Linux with Alvarium, Tailscale and a
+  firewall, and lets you pick a release from GitHub without signing in.
+- Settings › System update for system packages and Alvarium releases.
+- Coming from Strix: `scripts/migrate-from-strix` moves your account over.

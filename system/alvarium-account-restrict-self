@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installed to /usr/local/libexec by scripts/install-alvarium-system. Lets an
+# account with no type make itself a child, and nothing else.
+exec /usr/local/libexec/alvarium-account restrict-self

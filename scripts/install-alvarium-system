@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Installs Alvarium for every account on this computer, with adult and child
+# accounts.
+#
+#   sudo scripts/install-alvarium-system [--child USER]...
+#
+# - Copies this checkout to /opt/alvarium (root-owned, world-readable), so other
+#   accounts can run it without reading your home.
+# - Installs the account helper (/usr/local/libexec/alvarium-account), its polkit
+#   policy, and the "Alvarium" login session, which starts the full desktop for
+#   grown-ups, Kids Space for children, and a Welcome screen for anyone not
+#   set up yet.
+# - Records you (the person running sudo) as a grown-up, and each --child
+#   USER as a child, unless they already have a type.
+#
+# Rerun it after changing Alvarium to update the copy. Your own session keeps
+# running from this checkout.
+set -euo pipefail
+destination=/opt/alvarium
+libexec=/usr/local/libexec
+source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Run with sudo: sudo $0 $*" >&2
+    exit 1
+fi
+children=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --child) children+=("${2:?--child needs a username}"); shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+for child in "${children[@]}"; do
+    id "$child" >/dev/null 2>&1 || { echo "No such user: $child" >&2; exit 1; }
+done
+
+echo "Copying Alvarium to $destination"
+# A fresh copy beside the old one, swapped in at the end.
+staging="$destination.new"
+rm -rf -- "$staging"
+mkdir -p "$staging"
+tar -C "$source_root" -cf - \
+    --exclude=./.git --exclude=.venv --exclude='.venv-*' --exclude=__pycache__ \
+    --exclude=./.cache --exclude=./settings.json --exclude=./kids-space.json \
+    --exclude=./assets/video --exclude=./artifacts --exclude=node_modules \
+    --exclude=./modules/player/native/build --exclude='./.*-runtime-*' \
+    . | tar -C "$staging" -xf -
+rm -rf -- "$destination"
+mv -- "$staging" "$destination"
+chown -R root:root "$destination"
+chmod -R u+rwX,go+rX,go-w "$destination"
+
+echo "Installing the account helper, polkit policy and Alvarium session"
+install -d -m 755 "$libexec" /usr/share/polkit-1/actions /usr/share/wayland-sessions /etc/alvarium
+install -o root -g root -m 755 "$source_root/scripts/alvarium-account" "$libexec/alvarium-account"
+install -o root -g root -m 755 "$source_root/system/alvarium-account-restrict-self" "$libexec/alvarium-account-restrict-self"
+install -o root -g root -m 644 "$source_root/system/org.alvarium.accounts.policy" /usr/share/polkit-1/actions/org.alvarium.accounts.policy
+install -o root -g root -m 644 "$source_root/system/alvarium.desktop" /usr/share/wayland-sessions/alvarium.desktop
+
+# Types for accounts that don't have one yet.
+set_type() {
+    if [[ "$("$libexec/alvarium-account" type "$1")" == none ]]; then
+        "$libexec/alvarium-account" set-type "$1" "$2"
+        echo "  $1: $2"
+    fi
+}
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
+    set_type "$SUDO_USER" adult
+fi
+for child in "${children[@]}"; do
+    set_type "$child" child
+done
+
+echo "Done. At the login screen, choose the Alvarium session."

@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Bake axis coordinates from the canonical variable font for reliable Qt rendering."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+from fontTools.ttLib import TTFont
+from fontTools.varLib.instancer import instantiateVariableFont
+
+root = Path(__file__).resolve().parent.parent
+axes = json.loads(sys.argv[1])
+key = '/'.join(str(axes[tag]) for tag in ('FILL', 'wght', 'GRAD', 'opsz'))
+source = root / 'assets/fonts/MaterialSymbolsOutlined.ttf'
+digest = hashlib.sha256((source.stat().st_mtime_ns.__str__() + json.dumps(axes, sort_keys=True)).encode()).hexdigest()[:16]
+directory = root / '.cache/material-fonts'
+directory.mkdir(parents=True, exist_ok=True)
+output = directory / (digest + '.ttf')
+if not output.exists():
+    font = TTFont(source)
+    bounds = {axis.axisTag: (axis.minValue, axis.maxValue) for axis in font['fvar'].axes}
+    for tag, value in axes.items():
+        low, high = bounds[tag]
+        if not low <= value <= high:
+            raise ValueError(f'{tag} must be between {low} and {high}')
+    instantiateVariableFont(font, axes, inplace=True)
+    family = 'AlvariumSymbols-' + digest
+    # A unique family also avoids Qt reusing an earlier font's glyph cache.
+    for record in font['name'].names:
+        if record.nameID in (1, 4, 6, 16):
+            record.string = family.encode(record.getEncoding())
+        elif record.nameID in (2, 17):
+            record.string = 'Regular'.encode(record.getEncoding())
+    temporary = output.with_suffix('.tmp')
+    font.save(temporary)
+    temporary.replace(output)
+print(json.dumps({'key': key, 'path': output.as_uri()}))

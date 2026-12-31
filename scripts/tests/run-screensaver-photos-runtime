@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Set ALVARIUM_TEST_SHOT=/some/prefix to also save screenshots of both layouts, and
+# ALVARIUM_TEST_REMOTE to a Google Photos URL to load the landscape photo live.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.screensaver-photos-runtime-XXXXXX.qml")"
+work="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$work"' EXIT
+cp "$root/scripts/tests/screensaver-photos-runtime.qml" "$test_file"
+magick -size 400x300 gradient:'#88c0ff-#205030' "$work/landscape.png"
+magick -size 300x400 gradient:'#ffd27f-#803020' "$work/portrait.png"
+# ALVARIUM_TEST_PLATFORM=wayland opens a window on the running session instead.
+platform="${ALVARIUM_TEST_PLATFORM:-offscreen}"
+runtime="$XDG_RUNTIME_DIR"
+[ "$platform" = offscreen ] && runtime="$work"
+ALVARIUM_TEST_LANDSCAPE="file://$work/landscape.png" ALVARIUM_TEST_PORTRAIT="file://$work/portrait.png" \
+    XDG_RUNTIME_DIR="$runtime" QT_QPA_PLATFORM="$platform" timeout 40 quickshell -p "$test_file" 2>&1 \
+    | tee "$work/log" | grep -v -E "^\s*$" | tail -30 || true
+grep -q SCREENSAVER_PHOTOS_RUNTIME_PASS "$work/log"

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Open one Alvarium application, verify startup/focus, and report GUI failures."""
+from __future__ import annotations
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from urllib.parse import unquote, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+APPS = {
+    'music': ('Nebula Music Player', 'music-player.qml', 'music-player', 'Nebula Music Player'),
+    'files': ('Alvarium Files', 'file-explorer.qml', 'files', 'Alvarium Files'),
+    'video': ('Alvarium Player', 'video-player.qml', 'video-player', 'Alvarium Player'),
+    'jellyfin': ('Alvarium Jellyfin', 'jellyfin.qml', 'jellyfin', 'Alvarium Jellyfin'),
+    'editor': ('Alvarium Studio', 'video-editor.qml', 'video-editor', 'Alvarium Studio'),
+    'showcase': ('Alvarium component showcase', 'showcase.qml', 'showcase', 'Alvarium component showcase'),
+    'settings': ('Alvarium Settings', 'shell.qml', 'settings', 'Alvarium Settings'),
+    'assistant': ('Alvarium Assistant', 'shell.qml', 'assistant-app', 'Alvarium Assistant'),
+    'kids': ('Kids Space', 'kids-space.qml', 'kids-space', 'Kids Space'),
+}
+
+class LaunchError(Exception):
+    pass
+
+def instance_pids(output, config):
+    result = []
+    for block in re.split(r'(?m)^Instance ', output):
+        pid = re.search(r'Process ID:\s*(\d+)', block)
+        path = re.search(r'Config path:\s*(.+)', block)
+        if pid and path and Path(path.group(1).strip()).resolve() == config.resolve():
+            result.append(int(pid.group(1)))
+    return result
+
+class Launcher:
+    def __init__(self, app):
+        self.app = app
+        self.label, filename, self.target, self.title = APPS[app]
+        self.config = ROOT / filename
+        state = Path(os.environ.get('ALVARIUM_LAUNCH_LOG_DIR') or
+                     str(Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'alvarium/launches'))
+        state.mkdir(parents=True, exist_ok=True)
+        self.log_path = state / (app + '.log')
+        self.log = self.log_path.open('a', encoding='utf-8')
+        self.env = os.environ.copy()
+        self.note('\n' + time.strftime('%Y-%m-%d %H:%M:%S') + ' Opening ' + self.label)
+
+    def note(self, message):
+        self.log.write(message.rstrip() + '\n')
+        self.log.flush()
+
+    def run(self, command, timeout=3, log_output=True):
+        self.note('$ ' + shlex.join(map(str, command)))
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=self.env)
+        except subprocess.TimeoutExpired as error:
+            self.note('Command timed out')
+            raise LaunchError('The application stopped responding while opening.') from error
+        for output in (result.stdout, result.stderr):
+            if log_output and output.strip(): self.note(output)
+        return result
+
+    def pids(self):
+        result = self.run(['quickshell', 'list', '--all'])
+        return instance_pids(result.stdout, self.config) if result.returncode == 0 else []
+
+    def prepare(self, arguments):
+        if len(arguments) > (1 if self.app in ('files', 'video', 'editor') else 0):
+            raise LaunchError('Unexpected launch arguments.')
+        value = ''
+        if arguments:
+            raw = arguments[0]
+            if raw.startswith('file:'):
+                parsed = urlparse(raw)
+                if parsed.netloc not in ('', 'localhost'):
+                    raise LaunchError('Only local files and folders are supported.')
+                raw = unquote(parsed.path)
+            path = Path(raw).expanduser().resolve()
+            if not (path.is_dir() if self.app == 'files' else path.is_file()):
+                raise LaunchError('Folder not found.' if self.app == 'files' else 'Video file not found.')
+            value = path.as_uri()
+        if self.app == 'files': self.env['ALVARIUM_FILES_FOLDER'] = value
+        if self.app in ('video', 'editor', 'jellyfin'):
+            plugin = ROOT / 'modules/player/native/build/qml/Alvarium/Mpv/libalvariummpvplugin.so'
+            sources = [ROOT / ('modules/player/native/' + name) for name in ('MpvVideo.cpp', 'MpvVideo.h', 'CMakeLists.txt')]
+            if not plugin.exists() or any(p.stat().st_mtime > plugin.stat().st_mtime for p in sources):
+                result = self.run([str(ROOT / 'scripts/build-video-player')], timeout=180)
+                # Jellyfin still works without it, through Alvarium Player.
+                if result.returncode and self.app != 'jellyfin': raise LaunchError('The video player could not be built. See the launch log for details.')
+            import_path = str(ROOT / 'modules/player/native/build/qml')
+            self.env['QML_IMPORT_PATH'] = import_path + (':' + self.env['QML_IMPORT_PATH'] if self.env.get('QML_IMPORT_PATH') else '')
+            self.env['QSG_RHI_BACKEND'] = 'opengl'
+            if self.app == 'jellyfin': self.env['ALVARIUM_APP_ID'] = 'org.alvarium.Jellyfin'
+            else: self.env['ALVARIUM_VIDEO_SOURCE' if self.app == 'video' else 'ALVARIUM_EDITOR_SOURCE'] = value
+        return [value] if self.app in ('files', 'video', 'editor') else []
+
+    def ipc(self, arguments):
+        return self.run(['quickshell', 'ipc', '-p', str(self.config), 'call', self.target, 'open', *arguments])
+
+    def focus(self):
+        if not self.env.get('HYPRLAND_INSTANCE_SIGNATURE') or not shutil.which('hyprctl'):
+            self.note('Using the application activation request; Hyprland is unavailable.')
+            return
+        pids = self.pids()
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            result = self.run(['hyprctl', 'clients', '-j'], log_output=False)
+            try: clients = json.loads(result.stdout)
+            except (ValueError, TypeError): clients = []
+            candidates = [client for client in clients if client.get('pid') in pids
+                and (client.get('title') == self.title or
+                     (self.app == 'video' and client.get('title', '').endswith(' — Alvarium Player')))]
+            for client in candidates:
+                address = client.get('address', '')
+                if not re.fullmatch(r'0x[0-9a-fA-F]+', address): continue
+                # A compositor focus request restores the existing window's workspace,
+                # unlike requestActivate(), which is advisory and can be ignored.
+                self.run(['hyprctl', 'eval',
+                    'local previous=hl.get_config("cursor.no_warps"); '
+                    'hl.config({cursor={no_warps=true}}); '
+                    'local ok,err=pcall(function() hl.dispatch(hl.dsp.focus({window="address:' + address + '"})) end); '
+                    'hl.config({cursor={no_warps=previous}}); if not ok then error(err) end'])
+                active = self.run(['hyprctl', 'activewindow', '-j'], log_output=False)
+                try:
+                    if json.loads(active.stdout).get('address') == address:
+                        self.note('Window opened and focused: ' + address)
+                        return
+                except (ValueError, AttributeError): pass
+            time.sleep(0.1)
+        raise LaunchError('The app responded, but its window could not be brought forward.')
+
+    def open(self, arguments):
+        ipc_arguments = self.prepare(arguments)
+        try: opened = self.ipc(ipc_arguments).returncode == 0
+        except LaunchError: opened = False
+        if not opened:
+            running = self.pids()
+            if not running:
+                if self.app == 'settings':
+                    raise LaunchError('The Alvarium shell is not running. Settings is part of the shell.')
+                result = self.run(['quickshell', '--no-duplicate', '--daemonize', '-p', str(self.config)], timeout=12)
+                if result.returncode:
+                    raise LaunchError('The application failed to start. See the launch log for the QML error.')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    if self.ipc(ipc_arguments).returncode == 0:
+                        opened = True
+                        break
+                except LaunchError: pass
+                time.sleep(0.15)
+            if not opened: raise LaunchError('The app did not become ready. It may be reloading or have a QML error.')
+        self.focus()
+
+    def report(self, error):
+        message = str(error)
+        self.note('FAILED: ' + message)
+        print(f'{self.label}: {message}\nLaunch log: {self.log_path}', file=sys.stderr)
+        if shutil.which('notify-send'):
+            try:
+                subprocess.run(['notify-send', '--app-name=Alvarium', '--urgency=critical',
+                    self.label + ' could not open', message + '\nLaunch log: ' + str(self.log_path)], timeout=3)
+            except (OSError, subprocess.TimeoutExpired): pass
+
+def main(argv):
+    if not argv or argv[0] not in APPS:
+        print('Usage: launch-alvarium-app {' + ','.join(APPS) + '} [file-or-folder]', file=sys.stderr)
+        return 2
+    os.umask(0o077)
+    launcher = Launcher(argv[0])
+    # Serialize repeated clicks, so --no-duplicate cannot silently swallow a
+    # second launch while the first process is still starting its IPC server.
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / ('alvarium-launch-' + str(os.getuid()))
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with (runtime / (argv[0] + '.lock')).open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            launcher.open(argv[1:])
+        return 0
+    except (LaunchError, OSError) as error:
+        launcher.report(error)
+        return 1
+    finally:
+        launcher.log.close()
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

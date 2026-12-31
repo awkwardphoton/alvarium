@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run the automated checks: Python unit tests (with the project venvs for the
+# suites that need extra packages), the SDDM/login QML tests and the login
+# renders. Interactive QML runtime tests (scripts/tests/run-*-runtime) open
+# windows on the running session and are not included.
+set -uo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+qmltestrunner="${QMLTESTRUNNER:-/usr/lib/qt6/bin/qmltestrunner}"
+failed=()
+
+run() {
+    local name="$1"; shift
+    printf '\n== %s\n' "$name"
+    if "$@"; then printf -- '-- %s passed\n' "$name"; else failed+=("$name"); fi
+}
+# Suites needing extra packages run with their venv when it exists.
+venv_suite() {
+    local name="$1" python="$2" module="$3"
+    if [[ -x "$python" ]]; then
+        run "$name" bash -c 'cd "$1/scripts/tests" && "$2" -m unittest "$3"' _ "$root" "$python" "$module"
+    else
+        printf '\n== %s\n-- skipped: %s not set up\n' "$name" "${python#"$root"/}"
+    fi
+}
+
+run "greeter (python)" python3 -m unittest discover -s "$root/greeter/tests" -t "$root/greeter/tests"
+run "scripts (python)" python3 -m unittest discover -s "$root/scripts/tests" -t "$root/scripts/tests"
+venv_suite "casting (python)" "$root/.venv-cast/bin/python" test_cast_desktop
+venv_suite "music metadata (python)" "$root/modules/music/.venv/bin/python" test_music_metadata
+if [[ -x "$qmltestrunner" ]]; then
+    run "login (qml)" env QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+        timeout -k 2 120 "$qmltestrunner" -input "$root/sddm/tests"
+    run "login renders" "$root/scripts/render-login"
+else
+    printf '\n== qml\n-- skipped: %s not found\n' "$qmltestrunner"
+fi
+
+if ((${#failed[@]})); then
+    printf '\nFailed: %s\n' "${failed[*]}"
+    exit 1
+fi
+printf '\nAll checks passed.\n'

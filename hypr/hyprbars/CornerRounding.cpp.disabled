@@ -1,0 +1,62 @@
+#include "barDeco.hpp"
+#include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/pass/SurfacePassElement.hpp>
+#include <hyprland/src/plugins/HookSystem.hpp>
+#include <stdexcept>
+
+static CFunctionHook* cornerHook = nullptr;
+using AddPass = void (*)(Render::IHyprRenderer*, UP<IPassElement>&&);
+
+static void addWithCorners(Render::IHyprRenderer* renderer, UP<IPassElement>&& element) {
+    auto original = reinterpret_cast<AddPass>(cornerHook->m_original);
+    auto surface = dynamic_cast<CSurfacePassElement*>(element.get());
+    if (!surface || !surface->m_data.pWindow || surface->m_data.popup || !surface->m_data.mainSurface ||
+        surface->m_data.dontRound || surface->m_data.rounding <= 0) {
+        original(renderer, std::move(element));
+        return;
+    }
+    const auto window = surface->m_data.pWindow;
+    const bool hasBar = std::any_of(g_pGlobalState->bars.begin(), g_pGlobalState->bars.end(), [&](const auto& weak) {
+        auto bar = weak.lock();
+        return bar && bar->getOwner() == window && bar->hasVisibleBar();
+    });
+    if (!hasBar) {
+        original(renderer, std::move(element));
+        return;
+    }
+
+    // Render the upper strip square and the rest with the normal rounded mask.
+    // Both passes retain the full texture/UV mapping and have disjoint clips.
+    const CBox box = surface->getTexBox().scale(surface->m_data.pMonitor->m_scale).round();
+    const double stripHeight = std::min<double>(surface->m_data.rounding + 1, box.h);
+    CBox topClip = {box.x, box.y, box.w, stripHeight};
+    CBox bodyClip = {box.x, box.y + stripHeight, box.w, box.h - stripHeight};
+    if (!surface->m_data.clipBox.empty()) {
+        topClip = topClip.intersection(surface->m_data.clipBox);
+        bodyClip = bodyClip.intersection(surface->m_data.clipBox);
+    }
+    auto topData = surface->m_data;
+    topData.dontRound = true;
+    topData.rounding = 0;
+    topData.clipBox = topClip;
+    if (!topClip.empty()) original(renderer, makeUnique<CSurfacePassElement>(topData));
+    if (!bodyClip.empty()) {
+        surface->m_data.clipBox = bodyClip;
+        original(renderer, std::move(element));
+    }
+}
+
+void initCornerRounding() {
+    const auto functions = HyprlandAPI::findFunctionsByName(PHANDLE, "addPassElement");
+    const auto found = std::find_if(functions.begin(), functions.end(), [](const auto& f) {
+        return f.demangled.find("IHyprRenderer::addPassElement") != std::string::npos;
+    });
+    if (found == functions.end()) throw std::runtime_error("Alvarium: surface-pass hook unavailable");
+    cornerHook = HyprlandAPI::createFunctionHook(PHANDLE, found->address, reinterpret_cast<void*>(addWithCorners));
+    if (!cornerHook || !cornerHook->hook()) throw std::runtime_error("Alvarium: surface-pass hook failed");
+}
+
+void stopCornerRounding() {
+    if (cornerHook) cornerHook->unhook();
+    cornerHook = nullptr;
+}

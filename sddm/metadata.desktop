@@ -1,0 +1,10 @@
+[SddmGreeterTheme]
+Name=Alvarium
+Description=Alvarium login theme
+Author=awkwardphoton
+Type=sddm-theme
+Version=0.1
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-API=2.0
+QtVersion=6

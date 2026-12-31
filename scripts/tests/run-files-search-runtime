@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.files-search-runtime-XXXXXX.qml")"
+runtime_dir="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$runtime_dir"' EXIT
+cp "$root/scripts/tests/files-search-runtime.qml" "$test_file"
+mkdir -p "$runtime_dir/fixture/subfolder"
+printf a > "$runtime_dir/fixture/aaa.bin"
+printf 1234567890 > "$runtime_dir/fixture/zzz.jpg"
+touch "$runtime_dir/fixture/needle.txt" "$runtime_dir/fixture/subfolder/nested needle.txt"
+ALVARIUM_FILES_PREFERENCES="$runtime_dir/preferences.ini" ALVARIUM_SEARCH_FIXTURE="$runtime_dir/fixture" XDG_RUNTIME_DIR="$runtime_dir" QT_QPA_PLATFORM=offscreen timeout 12 quickshell -p "$test_file"
+
+rg -q "Test place" "$runtime_dir/preferences.ini"

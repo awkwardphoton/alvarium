@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shell_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${1:-}" in
+    --preview) exec quickshell -p "$shell_root/lock-preview.qml" ;;
+    -h|--help) printf '%s\n' 'Usage: lock-screen [--preview]' 'Click or type to show the password field. Preview closes with Escape.'; exit 0 ;;
+    "") ;;
+    *) printf '%s\n' 'Usage: lock-screen [--preview]' >&2; exit 2 ;;
+esac
+exec quickshell ipc -p "$shell_root/shell.qml" call lockscreen lock

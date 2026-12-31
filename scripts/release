@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Make an Alvarium release: a tag v1.0, v1.1, ... on main, named after a plant
+in alphabetical order ("Alvarium 1.0 · Aloe", "Alvarium 1.1 · Begonia"), and a
+GitHub release with that version's CHANGELOG.md notes and the install ISO.
+
+  scripts/release next [--major]     print the next version, tag and title
+  scripts/release tag [--major]      check main and CHANGELOG.md, then make the tag here
+  sudo scripts/build-iso             build the ISO from the tag (it records the tag)
+  scripts/release publish [--iso F]  push the tag and create the GitHub release
+                                     (F defaults to the newest iso/out/*.iso)
+
+Add --dry-run to tag or publish to print what would happen. CHANGELOG.md needs
+a section for the version before tagging, headed like the title:
+
+  ## Alvarium 1.1 · Begonia
+
+The release counts up from v1.0: --major starts the next major version
+(v2.0). The plant comes from the number of releases so far, so names never
+repeat; after Z, the alphabet starts again with a second plant for each letter.
+"""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+CHANGELOG = ROOT / 'CHANGELOG.md'
+TAG = re.compile(r'^v(\d+)\.(\d+)$')
+# Two plants a letter, A to Z; the second row starts after Zinnia.
+PLANTS = [
+    'Aloe', 'Begonia', 'Cactus', 'Dahlia', 'Echeveria', 'Fern', 'Gardenia', 'Hosta', 'Iris', 'Jasmine',
+    'Kalanchoe', 'Lavender', 'Monstera', 'Nasturtium', 'Orchid', 'Peperomia', 'Quince', 'Rosemary', 'Sage',
+    'Tulip', 'Ulmus', 'Violet', 'Wisteria', 'Xanthosoma', 'Yucca', 'Zinnia',
+    'Agave', 'Bamboo', 'Calathea', 'Daisy', 'Elder', 'Fuchsia', 'Geranium', 'Heather', 'Ivy', 'Juniper',
+    'Kentia', 'Lupin', 'Magnolia', 'Narcissus', 'Oleander', 'Poppy', 'Quillwort', 'Rose', 'Sorrel',
+    'Thyme', 'Umbellifer', 'Verbena', 'Willow', 'Xeranthemum', 'Yarrow', 'Zelkova',
+]
+
+
+def git(*arguments, check=True):
+    return subprocess.run(['git', '-C', str(ROOT), *arguments], capture_output=True, text=True,
+                          check=check).stdout.strip()
+
+
+def releases():
+    """Release tags (vX.Y) in version order."""
+    tags = [tag for tag in git('tag', '--list', 'v*').split() if TAG.match(tag)]
+    return sorted(tags, key=lambda tag: tuple(int(part) for part in TAG.match(tag).groups()))
+
+
+def next_release(tags, major=False):
+    if not tags:
+        version = (1, 0)
+    else:
+        last = tuple(int(part) for part in TAG.match(tags[-1]).groups())
+        version = (last[0] + 1, 0) if major else (last[0], last[1] + 1)
+    if len(tags) >= len(PLANTS):
+        sys.exit(f'release: out of plant names after {len(PLANTS)} releases; add more to PLANTS')
+    plant = PLANTS[len(tags)]
+    number = f'{version[0]}.{version[1]}'
+    return f'v{number}', f'Alvarium {number} · {plant}'
+
+
+def notes(title, text=None):
+    """The CHANGELOG.md section headed `## <title>`, without the heading, or None."""
+    text = CHANGELOG.read_text() if text is None else text
+    match = re.search(rf'^## {re.escape(title)}[ \t]*\n(.*?)(?=^## |\Z)', text, re.M | re.S)
+    return match[1].strip() if match else None
+
+
+def say(text, dry_run):
+    print(('would: ' if dry_run else '') + text)
+
+
+def command_tag(args):
+    tags = releases()
+    tag, title = next_release(tags, args.major)
+    branch = git('symbolic-ref', '-q', '--short', 'HEAD', check=False)
+    problems = []
+    if branch != 'main':
+        problems.append(f'releases are tagged on main, and this is {branch or "a detached HEAD"}')
+    if git('status', '--porcelain', '--untracked-files=no'):
+        problems.append('there are uncommitted changes')
+    git('fetch', '--quiet', 'origin', 'main', check=False)
+    if branch == 'main' and git('rev-parse', 'HEAD') != git('rev-parse', 'origin/main', check=False):
+        problems.append('main is not the same as origin/main; pull or push first')
+    if notes(title) is None:
+        problems.append(f'CHANGELOG.md has no "## {title}" section')
+    if problems and not args.dry_run:
+        sys.exit('release: not tagging ' + tag + ':\n  - ' + '\n  - '.join(problems))
+    for problem in problems:
+        print(f'(would stop: {problem})')
+    say(f'tag {git("rev-parse", "--short", "HEAD")} as {tag} "{title}"', args.dry_run)
+    if not args.dry_run:
+        git('tag', '--annotate', tag, '--message', title)
+        print(f'Next: sudo scripts/build-iso, then scripts/release publish')
+
+
+def command_publish(args):
+    tags = releases()
+    if not tags:
+        sys.exit('release: no vX.Y tag yet; run scripts/release tag first')
+    tag = tags[-1]
+    title = git('tag', '--list', '--format=%(contents:subject)', tag) or tag
+    body = notes(title)
+    if body is None:
+        sys.exit(f'release: CHANGELOG.md has no "## {title}" section')
+    iso = Path(args.iso) if args.iso else max((ROOT / 'iso/out').glob('*.iso'), key=lambda path: path.stat().st_mtime,
+                                              default=None)
+    if not iso or not iso.is_file():
+        sys.exit('release: no ISO; build one with sudo scripts/build-iso, or pass --iso FILE')
+    # Built from this tag, so its installer knows which release it is.
+    if iso.stat().st_mtime < float(git('log', '-1', '--format=%ct', tag)):
+        sys.exit(f'release: {iso.name} is older than {tag}; rebuild it from the tag')
+    asset = f'alvarium-{tag[1:]}-x86_64.iso'
+    say(f'push {tag} to origin', args.dry_run)
+    say(f'create the GitHub release "{title}" with {len(body.splitlines())} lines of notes and {iso.name} as {asset}',
+        args.dry_run)
+    if args.dry_run:
+        return
+    subprocess.run(['git', '-C', str(ROOT), 'push', 'origin', f'refs/tags/{tag}'], check=True)
+    notes_file = ROOT / '.cache' / f'release-{tag}.md'
+    notes_file.parent.mkdir(exist_ok=True)
+    notes_file.write_text(body + '\n')
+    # gh names the asset after the file it is given: a link with the release's name.
+    link = notes_file.parent / asset
+    link.unlink(missing_ok=True)
+    link.symlink_to(iso.resolve())
+    subprocess.run(['gh', 'release', 'create', tag, '--verify-tag', '--title', title, '--notes-file', str(notes_file),
+                    str(link)], cwd=ROOT, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=['next', 'tag', 'publish'])
+    parser.add_argument('--major', action='store_true', help='start the next major version')
+    parser.add_argument('--iso', help='publish: the ISO to attach')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    if args.command == 'next':
+        tag, title = next_release(releases(), args.major)
+        print(f'{tag}  {title}')
+    elif args.command == 'tag':
+        command_tag(args)
+    else:
+        command_publish(args)
+
+
+if __name__ == '__main__':
+    main()

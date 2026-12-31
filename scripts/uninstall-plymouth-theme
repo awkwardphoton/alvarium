@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Remove the Alvarium boot splash: its boot entry, initramfs, preset, hand-off and
+# theme, plus anything the earlier installer changed in the normal boot (the
+# plymouth hook drop-in, --retain-splash and the edited boot entry). Plymouth is
+# removed last, once nothing refers to it.
+set -euo pipefail
+if (( EUID != 0 )); then
+    exec sudo -- "$0" "$@"
+fi
+backup=/var/backups/alvarium-plymouth
+preset=/etc/mkinitcpio.d/linux.preset
+
+# Boot back into the normal entry first, so nothing below can leave the default dangling.
+default_var=/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+if [[ -f "$default_var" && "$(tail -c +5 "$default_var" | tr -d '\0')" == alvarium-splash.conf ]]; then
+    # Back to loader.conf's default.
+    bootctl set-default ""
+fi
+bootctl set-oneshot "" 2>/dev/null || true
+rm -f /boot/loader/entries/alvarium-splash.conf /boot/initramfs-linux-alvarium.img /etc/mkinitcpio-alvarium.conf
+if [[ -f "$backup/linux.preset" ]]; then
+    cp -a "$backup/linux.preset" "$preset"
+    rm -f "$backup/linux.preset"
+fi
+
+# The earlier installer: it edited the normal entry and initramfs.
+rebuild=0
+if [[ -d "$backup/original/entries" ]]; then
+    cp -a "$backup"/original/entries/*.conf /boot/loader/entries/
+    if [[ -f "$backup/original/plymouthd.conf" && ! -f "$backup/plymouthd.conf" ]]; then
+        cp -a "$backup/original/plymouthd.conf" "$backup/plymouthd.conf"
+    fi
+    rm -rf "$backup/original"
+fi
+if [[ -e /etc/mkinitcpio.conf.d/alvarium-plymouth.conf ]]; then
+    rm -f /etc/mkinitcpio.conf.d/alvarium-plymouth.conf
+    rebuild=1
+fi
+rm -f /etc/systemd/system/plymouth-quit.service.d/alvarium-retain-splash.conf \
+    /etc/systemd/system/plymouth-start.service.d/alvarium-splash-only.conf
+rmdir /etc/systemd/system/plymouth-quit.service.d /etc/systemd/system/plymouth-start.service.d 2>/dev/null || true
+
+rm -f /etc/systemd/system/alvarium-splash-confirm.service /etc/systemd/system/user@.service.d/alvarium-splash-confirm.conf /var/lib/alvarium/splash-unconfirmed
+rmdir /etc/systemd/system/user@.service.d 2>/dev/null || true
+systemctl disable alvarium-boot-handoff.service 2>/dev/null || true
+rm -f /etc/systemd/system/alvarium-boot-handoff.service /usr/local/lib/alvarium/alvarium-boot-handoff /etc/sddm.conf.d/91-alvarium-boot.conf
+rmdir /usr/local/lib/alvarium 2>/dev/null || true
+rm -rf /usr/share/plymouth/themes/alvarium
+if [[ -f "$backup/plymouthd.conf" && -d /etc/plymouth ]]; then
+    cp -a "$backup/plymouthd.conf" /etc/plymouth/plymouthd.conf
+elif [[ -f /etc/plymouth/plymouthd.conf ]] && grep -q '^Theme=alvarium' /etc/plymouth/plymouthd.conf; then
+    rm -f /etc/plymouth/plymouthd.conf
+fi
+rm -f "$backup/plymouthd.conf"
+rmdir "$backup" 2>/dev/null || true
+systemctl daemon-reload
+# Only the earlier installer touched the normal initramfs.
+if (( rebuild )); then mkinitcpio -p linux; fi
+if pacman -Q plymouth >/dev/null 2>&1; then pacman -Rns plymouth; fi
+printf 'Removed the Alvarium boot splash. The normal boot entry is the default.\n'

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Install the Qt 6 SDDM greeter and a self-contained Alvarium theme for next boot.
+set -euo pipefail
+if (( EUID != 0 )); then
+    exec sudo -- "$0" "$@"
+fi
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+existing=""
+# readlink -f can succeed for a missing final path component. Only resolve
+# an actual service entry, including dangling symlinks and masked units.
+if [[ -e /etc/systemd/system/display-manager.service || -L /etc/systemd/system/display-manager.service ]]; then
+    existing=$(readlink -f /etc/systemd/system/display-manager.service || printf "%s" /etc/systemd/system/display-manager.service)
+fi
+if [[ -n "$existing" && "${existing##*/}" != sddm.service ]]; then
+    printf 'Another display manager is enabled: %s. No changes made.\n' "$existing" >&2
+    exit 1
+fi
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+python3 "$root/scripts/export-sddm-theme" "$stage/alvarium"
+# The Arch package uses Qt 6; Qt SVG is required by theme assets.
+pacman -S --needed sddm qt6-svg
+stamp=$(date +%Y%m%d-%H%M%S)
+backup="/var/backups/alvarium-sddm/$stamp"
+install -d "$backup" /usr/share/sddm/themes /etc/sddm.conf.d
+if [[ -e /usr/share/sddm/themes/alvarium ]]; then
+    cp -a /usr/share/sddm/themes/alvarium "$backup/theme"
+fi
+if [[ -f /etc/sddm.conf.d/90-alvarium.conf ]]; then
+    cp -a /etc/sddm.conf.d/90-alvarium.conf "$backup/90-alvarium.conf"
+fi
+rm -rf /usr/share/sddm/themes/alvarium
+cp -a "$stage/alvarium" /usr/share/sddm/themes/alvarium
+chown -R root:root /usr/share/sddm/themes/alvarium
+chmod -R a+rX /usr/share/sddm/themes/alvarium
+cat > /etc/sddm.conf.d/90-alvarium.conf <<'CONFIG'
+[Theme]
+Current=alvarium
+CONFIG
+# Enable only. Starting/restarting a display manager can terminate this session.
+systemctl enable sddm.service
+printf '\nInstalled Alvarium SDDM with Qt 6. Enabled for next boot; current session unchanged.\n'
+printf 'Backups: %s\n' "$backup"
+printf 'Choose Hyprland in the session selector at login.\n'
+printf 'Recovery from a text console: sudo systemctl disable sddm.service\n'

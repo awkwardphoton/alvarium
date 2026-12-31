@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Watches the pointer for a wiggle, which wakes the magic pointer.
+
+Asks Hyprland where the cursor is about 60 times a second over its request
+socket (no processes are started), and prints one line when the pointer is
+shaken side to side:
+
+    {"event": "wiggle", "x": 1549, "y": 464}
+
+A wiggle is at least four quick turns within 0.8 s, each swing 40 px or more,
+while the pointer stays roughly in one place. Nothing fires while a window is
+fullscreen (games, video), or for 2 s after the last wiggle.
+"""
+import json
+import os
+import socket
+import sys
+import time
+
+INTERVAL = 1 / 60
+WINDOW = 0.8
+TURNS = 4
+SWING = 40
+DRIFT = 320
+COOLDOWN = 2.0
+
+
+def socket_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return os.path.join(runtime, "hypr", os.environ["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
+
+
+def ask(path, request):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(0.5)
+        connection.connect(path)
+        connection.sendall(request.encode())
+        reply = b""
+        while chunk := connection.recv(65536):
+            reply += chunk
+    return json.loads(reply)
+
+
+class Wiggle:
+    """Counts direction changes of horizontal movement."""
+
+    def __init__(self):
+        self.turns = []          # times of turns
+        self.direction = 0
+        self.anchor = None       # x where the current swing began
+        self.extreme = None      # furthest x of the current swing
+        self.recent = []         # (time, x, y) for drift
+
+    def feed(self, now, x, y):
+        self.recent = [sample for sample in self.recent if now - sample[0] <= WINDOW] + [(now, x, y)]
+        self.turns = [turn for turn in self.turns if now - turn <= WINDOW]
+        if self.extreme is None:
+            self.anchor = self.extreme = x
+            return False
+        step = x - self.extreme
+        if self.direction == 0:
+            if abs(x - self.anchor) >= SWING:
+                self.direction = 1 if x > self.anchor else -1
+                self.extreme = x
+            return False
+        if step * self.direction > 0:
+            self.extreme = x
+        elif abs(step) >= SWING and abs(self.extreme - self.anchor) >= SWING:
+            # Turned back after a full swing.
+            self.turns.append(now)
+            self.anchor = self.extreme
+            self.extreme = x
+            self.direction = -self.direction
+        xs = [sample[1] for sample in self.recent]
+        ys = [sample[2] for sample in self.recent]
+        steady = max(xs) - min(xs) <= DRIFT * 1.5 and max(ys) - min(ys) <= DRIFT / 2
+        return len(self.turns) >= TURNS and steady
+
+    def reset(self):
+        self.__init__()
+
+
+def main():
+    path = socket_path()
+    wiggle = Wiggle()
+    last_fire = 0.0
+    last = None
+    while True:
+        started = time.monotonic()
+        try:
+            position = ask(path, "j/cursorpos")
+            x, y = position["x"], position["y"]
+            if (x, y) != last:
+                last = (x, y)
+                if wiggle.feed(started, x, y) and started - last_fire >= COOLDOWN:
+                    wiggle.reset()
+                    window = ask(path, "j/activewindow") or {}
+                    if not window.get("fullscreen"):
+                        last_fire = started
+                        print(json.dumps({"event": "wiggle", "x": x, "y": y}), flush=True)
+            elif wiggle.turns and started - max(wiggle.turns) > WINDOW:
+                wiggle.reset()
+        except (OSError, ValueError, KeyError):
+            time.sleep(1)
+        time.sleep(max(0.0, INTERVAL - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

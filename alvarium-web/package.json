@@ -1,0 +1,33 @@
+{
+  "name": "@alvarium/design-system",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Alvarium design tokens, opt-in CSS components and optional native web interactions.",
+  "type": "module",
+  "exports": {
+    ".": "./dist/alvarium.js",
+    "./css": "./dist/alvarium.css",
+    "./fonts": "./dist/fonts.css",
+    "./tokens": "./dist/tokens.js",
+    "./tokens.json": "./dist/tokens.json",
+    "./spring": "./dist/spring.js",
+    "./shapes": "./dist/shapes.js",
+    "./tokens.css": "./dist/tokens.css"
+  },
+  "files": [
+    "dist",
+    "assets",
+    "README.md",
+    "NOTICE.md"
+  ],
+  "sideEffects": [
+    "**/*.css",
+    "./dist/alvarium.js"
+  ],
+  "scripts": {
+    "build": "python3 tools/build.py",
+    "check": "python3 tools/build.py --check",
+    "test": "node --test tests/core.test.mjs",
+    "showcase": "python3 -m http.server 4173 --bind 127.0.0.1"
+  }
+}

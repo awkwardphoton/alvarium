@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Set up Alvarium on this computer from this checkout, in the terminal.
+
+  scripts/install                  walk through it, asking about the optional parts
+  scripts/install --yes            take the defaults without asking
+  scripts/install --dry-run        change nothing; print every action instead
+  scripts/install --prefix DIR     write your files under DIR instead of your home,
+                                   and only describe system (sudo) changes
+  scripts/install --no-sudo        do your part for real, only describe system changes
+  scripts/install --with sddm,plymouth --without cast
+                                   choose parts up front (see --list)
+  scripts/install --restore FILE   also bring back state saved by scripts/backup-state
+  scripts/install --list           list the parts and their defaults
+
+Safe to run again: packages already installed are skipped, files that are
+already right are left alone, and a file that differs is backed up next to
+itself (NAME.alvarium-backup-DATE) before it is replaced.
+
+install.sh at the top of the checkout clones Alvarium first and then runs this.
+scripts/alvarium-installer is the graphical installer; both share
+scripts/alvarium_install.py and scripts/alvarium-install.
+"""
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+from alvarium_install import PACKAGES, VENVS  # noqa: E402
+
+STAMP = datetime.now().strftime('%Y%m%d-%H%M%S')
+
+# id: (default, title, explanation, needs sudo, touches the boot path)
+PARTS = {
+    'packages': (True, 'Core and recommended packages', 'pacman packages the shell and its apps use', True, False),
+    'optional-packages': (False, 'Optional packages', 'KDE Connect, GNOME Keyring, Kids Space speech and OCR, Dolphin', True, False),
+    'hypr': (True, 'Hyprland config', '~/.config/hypr/hyprland.lua from session/adult.lua (the old one is backed up)', False, False),
+    'colors': (True, 'Wallpaper colors', f'Python environment {VENVS["colors"][0]}', False, False),
+    'icons': (True, 'Sharper Material Symbols', f'Python environment {VENVS["icons"][0]}', False, False),
+    'cast': (False, 'Casting', f'Python environment {VENVS["cast"][0]} for Chromecasts', False, False),
+    'music': (False, 'Music tag editing', 'Python environment modules/music/.venv', False, False),
+    'launchers': (True, 'App launchers', 'Files, Music, Player, Studio, Jellyfin and Kids Space in your app list', False, False),
+    'cursors': (True, 'Alvarium Cursors', 'build, install and select the cursor theme', False, False),
+    'kitty': (True, 'Terminal styling', '~/.config/kitty/kitty.conf following the shell colors', False, False),
+    'wallpapers': (True, 'Wallpaper folder', '~/Pictures/Wallpapers, where Super+Shift+W picks from', False, False),
+    'buds': (False, 'Pixel Buds default output', 'WirePlumber script from integrations/wireplumber (your Buds\' address)', False, False),
+    'muse': (False, 'Muse gadget', 'fetch the Muse SDK and enable the alvarium-muse user unit', False, False),
+    'system': (False, 'Alvarium for every account', '/opt/alvarium, the Alvarium login session and grown-up/child accounts', True, False),
+    'sddm': (False, 'SDDM login screen', 'install SDDM with the Alvarium theme and enable it for next boot', True, True),
+    'login-sync': (False, 'Login screen follows your colors', 'sudoers rule and alvarium-login-sync user units (with SDDM)', True, False),
+    'greeter': (False, 'Alvarium greeter (greetd)', 'instead of SDDM; enables greetd for next boot', True, True),
+    'plymouth': (False, 'Boot splash', 'Plymouth on its own systemd-boot entry, tried once on the next boot', True, True),
+    'kids-reading': (False, 'Kids Space reading', 'Tesseract and Vosk for the book reader', True, False),
+    'kids-voice': (False, 'Kids Space voice', 'Piper and its voice for every account', True, False),
+}
+
+
+# ---- Output -----------------------------------------------------------------
+
+def color(code, text):
+    return f'\033[{code}m{text}\033[0m' if sys.stdout.isatty() else text
+
+
+def heading(text):
+    print('\n' + color('1;36', f'==> {text}'), flush=True)
+
+
+def note(text):
+    print(f'    {text}', flush=True)
+
+
+def warn(text):
+    print(color('33', f'    ! {text}'), flush=True)
+
+
+class Installer:
+    def __init__(self, args):
+        self.dry_run = args.dry_run
+        self.prefix = Path(args.prefix).resolve() if args.prefix else None
+        # A test prefix never touches the system.
+        self.no_sudo = args.no_sudo or bool(self.prefix)
+        self.yes = args.yes
+        self.home = self.prefix or Path.home()
+        if self.prefix:
+            self.config = self.home / '.config'
+            self.data = self.home / '.local/share'
+        else:
+            self.config = Path(os.environ.get('XDG_CONFIG_HOME') or self.home / '.config')
+            self.data = Path(os.environ.get('XDG_DATA_HOME') or self.home / '.local/share')
+        self.warnings = []  # things for you to do afterwards
+        self.failures = []
+        self.chosen = {}
+
+    # -- Questions --
+
+    def ask(self, question, default):
+        if self.yes or not sys.stdin.isatty():
+            return default
+        hint = 'Y/n' if default else 'y/N'
+        while True:
+            try:
+                answer = input(f'    {question} [{hint}] ').strip().lower()
+            except EOFError:
+                return default
+            if not answer:
+                return default
+            if answer in ('y', 'yes'):
+                return True
+            if answer in ('n', 'no'):
+                return False
+
+    def choose(self, part, preset):
+        default, title, explanation, sudo, boot = PARTS[part]
+        if part in preset:
+            choice = preset[part]
+        else:
+            if boot:
+                explanation += '. This changes how the computer boots or logs in'
+            choice = self.ask(f'{title}: {explanation}{" (sudo)" if sudo else ""}?', default)
+        self.chosen[part] = choice
+        return choice
+
+    # -- Actions --
+
+    def env(self):
+        env = dict(os.environ)
+        if self.prefix:
+            env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.config), XDG_DATA_HOME=str(self.data),
+                       XDG_STATE_HOME=str(self.home / '.local/state'))
+        return env
+
+    def run(self, command, check=True, **kwargs):
+        """Runs a command as you; in a dry run only prints it."""
+        print(color('2', '    $ ' + shlex.join(str(part) for part in command)), flush=True)
+        if self.dry_run:
+            return True
+        result = subprocess.run([str(part) for part in command], env=kwargs.pop('env', self.env()), **kwargs)
+        if result.returncode:
+            if check:
+                raise RuntimeError(f'{Path(str(command[0])).name} exited with {result.returncode}')
+            return False
+        return True
+
+    def sudo(self, command):
+        """Runs a command as root; without sudo (or in a dry run) only prints it."""
+        if self.no_sudo and not self.dry_run:
+            print(color('2', '    # (not run) sudo ' + shlex.join(str(part) for part in command)), flush=True)
+            return
+        self.run(['sudo', *command], env=dict(os.environ))
+
+    def place(self, target, data, mode=0o644):
+        """Writes a file unless it already holds data, backing up a different one."""
+        data = data if isinstance(data, bytes) else data.encode()
+        if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
+            note(f'{target} is already up to date.')
+            return
+        if target.exists() or target.is_symlink():
+            backup = target.with_name(f'{target.name}.alvarium-backup-{STAMP}')
+            note(f'Back up {target} to {backup.name}')
+            if not self.dry_run:
+                os.replace(target, backup)
+        note(f'Write {target}')
+        if self.dry_run:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f'.{target.name}.alvarium-new')
+        temporary.write_bytes(data)
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+
+    def step(self, title, action):
+        heading(title)
+        try:
+            action()
+        except Exception as error:  # noqa: BLE001 - keep going, report at the end
+            warn(f'{title} failed: {error}')
+            self.failures.append(f'{title}: {error}')
+
+
+# ---- Steps ------------------------------------------------------------------
+
+def installed_packages():
+    try:
+        return set(subprocess.run(['pacman', '-Qq'], capture_output=True, text=True, check=True).stdout.split())
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def packages(job, groups):
+    wanted = [name for name, group, _ in PACKAGES if group in groups]
+    installed = installed_packages()
+    if installed is None:
+        raise RuntimeError('pacman is not available; install these yourself: ' + ' '.join(wanted))
+    missing = [name for name in wanted if name not in installed]
+    if not missing:
+        note(f'All {len(wanted)} packages are installed.')
+        return
+    purposes = {name: purpose for name, _, purpose in PACKAGES}
+    for name in missing:
+        note(f'{name:30} {purposes[name]}')
+    job.sudo(['pacman', '-S', '--needed', *(['--noconfirm'] if job.yes else []), *missing])
+
+
+def backend(job, plan):
+    """Your-account tasks, carried out by scripts/alvarium-install (shared with the
+    graphical installer). Its JSON events are printed as plain lines."""
+    command = [ROOT / 'scripts/alvarium-install', 'run', '--plan', json.dumps(plan)]
+    if job.dry_run:
+        command.append('--dry-run')
+    if job.prefix:
+        command += ['--prefix', job.prefix]
+    print(color('2', '    $ ' + shlex.join(str(part) for part in command)), flush=True)
+    process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, text=True)
+    ok, message = False, ''
+    for line in process.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            note(line.rstrip('\n'))
+            continue
+        if event.get('type') == 'log':
+            note(f'[{event["id"]}] {event["text"]}')
+        elif event.get('type') == 'task' and event.get('state') == 'running':
+            print(color('1', f'  - {event["id"]}'), flush=True)
+        elif event.get('type') == 'finished':
+            ok, message = event.get('ok'), event.get('message', '')
+    process.wait()
+    if not ok:
+        raise RuntimeError(message or f'alvarium-install exited with {process.returncode}')
+
+
+def activate_cursors(job):
+    # Links ~/.icons/Alvarium-Cursors* (Hyprland looks there), and sets GTK and
+    # session defaults. gsettings needs a session bus, so it may fail from a TTY.
+    if job.prefix:
+        note('Test prefix: not selecting the cursor theme (it calls gsettings).')
+        return
+    if not job.run([ROOT / 'scripts/activate-cursor-theme', '--size', '24'], check=False):
+        job.warnings.append('Cursor theme: re-run scripts/activate-cursor-theme from inside Hyprland.')
+
+
+def kitty(job):
+    template = (ROOT / 'integrations/kitty/kitty.conf').read_text()
+    job.place(job.config / 'kitty/kitty.conf', template.replace('@ALVARIUM_ROOT@', str(ROOT)))
+    # The colors file is written by scripts/kitty-theme whenever the palette changes.
+    if not (ROOT / 'integrations/kitty/colors.conf').exists():
+        note('integrations/kitty/colors.conf appears once the shell has picked its colors.')
+
+
+def wallpapers(job):
+    folder = job.home / 'Pictures/Wallpapers'
+    if not folder.is_dir():
+        note(f'Create {folder}')
+        if not job.dry_run:
+            folder.mkdir(parents=True, exist_ok=True)
+    pictures = [path for path in folder.glob('*') if path.suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}] \
+        if folder.is_dir() else []
+    if not pictures:
+        job.warnings.append(f'Put some wallpapers in {folder}; the colors come from them.')
+    else:
+        note(f'{len(pictures)} wallpapers in {folder}.')
+
+
+def buds(job):
+    source = ROOT / 'integrations/wireplumber'
+    job.place(job.config / 'wireplumber/wireplumber.conf.d/51-alvarium-buds-default.conf',
+              (source / '51-alvarium-buds-default.conf').read_bytes())
+    job.place(job.data / 'wireplumber/scripts/alvarium/buds-default.lua', (source / 'buds-default.lua').read_bytes())
+    note('WirePlumber picks it up at its next start: systemctl --user restart wireplumber')
+
+
+def music_venv(job):
+    if (ROOT / 'modules/music/.venv/bin/python').exists():
+        note('modules/music/.venv exists; updating its packages.')
+    job.run([ROOT / 'scripts/setup-music-metadata'])
+
+
+def muse(job):
+    if job.prefix:
+        note('Test prefix: not fetching the Muse SDK or enabling its unit.')
+        return
+    job.run([ROOT / 'scripts/muse-gadget', 'setup'])
+    job.warnings.append('Muse: run scripts/muse-gadget token and scripts/muse-gadget pair once.')
+
+
+def login_sync(job):
+    # Runs as you and asks for sudo itself for its system half.
+    command = [ROOT / 'scripts/install-login-sync']
+    if job.no_sudo and not job.dry_run:
+        print(color('2', '    # (not run, uses sudo) ' + shlex.join(str(part) for part in command)), flush=True)
+        return
+    job.run(command)
+
+
+STATE_FILES = ['settings.json', 'kids-space.json', 'jellyfin-preferences.ini', 'files-preferences.ini',
+               'music-preferences.ini', '.cache/dynamic-colors.json']
+
+
+def restore(job, archive):
+    """Brings back what scripts/backup-state saved: alvarium/* into this checkout
+    and home/* into your home, backing up files that differ."""
+    with tempfile.TemporaryDirectory() as directory, tarfile.open(archive) as tar:
+        tar.extractall(directory, filter='data')
+        unpacked = Path(directory)
+        for top, destination in (('alvarium', ROOT), ('home', job.home)):
+            base = unpacked / top
+            if not base.is_dir():
+                continue
+            for source in sorted(path for path in base.rglob('*') if path.is_file() and not path.is_symlink()):
+                relative = source.relative_to(base)
+                target = destination / relative
+                if top == 'alvarium' and job.prefix:
+                    # A test prefix leaves the checkout alone.
+                    target = job.prefix / 'alvarium-checkout' / relative
+                job.place(target, source.read_bytes(), 0o600 if 'state/alvarium' in str(relative) else 0o644)
+    # Sign-ins may be among them: keep that folder private, as the scripts that write it do.
+    private = job.home / '.local/state/alvarium'
+    if private.is_dir() and not job.dry_run:
+        for folder in [private, *(path for path in private.rglob('*') if path.is_dir() and not path.is_symlink())]:
+            os.chmod(folder, 0o700)
+
+
+# ---- Main -------------------------------------------------------------------
+
+def parse_parts(text, value):
+    result = {}
+    for part in filter(None, (text or '').split(',')):
+        if part not in PARTS:
+            sys.exit(f'Unknown part: {part}. See scripts/install --list')
+        result[part] = value
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--yes', '-y', action='store_true')
+    parser.add_argument('--prefix')
+    parser.add_argument('--no-sudo', action='store_true')
+    parser.add_argument('--with', dest='with_parts')
+    parser.add_argument('--without', dest='without_parts')
+    parser.add_argument('--restore')
+    parser.add_argument('--list', action='store_true')
+    args = parser.parse_args()
+    if args.list:
+        for part, (default, title, explanation, sudo, boot) in PARTS.items():
+            flags = ' '.join(flag for flag, on in (('sudo', sudo), ('boot', boot)) if on)
+            print(f'{part:18} {"on " if default else "off"}  {title}: {explanation}{f"  [{flags}]" if flags else ""}')
+        return
+    if os.geteuid() == 0:
+        sys.exit('Run the installer as yourself, not root; it uses sudo where it must.')
+    if args.restore and not Path(args.restore).is_file():
+        sys.exit(f'No such backup: {args.restore}')
+    preset = {**parse_parts(args.with_parts, True), **parse_parts(args.without_parts, False)}
+    job = Installer(args)
+
+    print(color('1', 'Alvarium installer') + f'  ({ROOT})')
+    if job.dry_run:
+        note('Dry run: nothing will be changed.')
+    if job.prefix:
+        note(f'Test prefix: your files go under {job.prefix}; system changes are only described.')
+    elif job.no_sudo:
+        note('No sudo: system changes are only described.')
+    if ROOT != Path.home() / '.config/alvarium' and not job.prefix:
+        note(f'Alvarium is not at ~/.config/alvarium; the config written here points at {ROOT}.')
+
+    print('\nWhat to set up:')
+    for part in PARTS:
+        if part == 'login-sync' and not (job.chosen.get('sddm') or Path('/usr/share/sddm/themes/alvarium').is_dir()):
+            job.chosen[part] = preset.get(part, False)
+            continue
+        if part == 'greeter' and job.chosen.get('sddm'):
+            job.chosen[part] = False
+            continue
+        job.choose(part, preset)
+    on = [part for part, choice in job.chosen.items() if choice]
+    print('\n    ' + ', '.join(on))
+    if not job.dry_run and not job.ask('Go ahead?', True):
+        return
+
+    groups = {'core', 'recommended'} if job.chosen['packages'] else set()
+    if job.chosen['optional-packages']:
+        groups.add('optional')
+    if groups:
+        job.step('Packages', lambda: packages(job, groups))
+    if args.restore:
+        job.step(f'Restore {args.restore}', lambda: restore(job, args.restore))
+
+    plan = {'venvs': [key for key in ('colors', 'icons', 'cast') if job.chosen[key]],
+            'hypr': 'replace' if job.chosen['hypr'] else 'keep',
+            'launchers': job.chosen['launchers'], 'cursors': job.chosen['cursors']}
+    if plan['venvs'] or plan['launchers'] or plan['cursors'] or job.chosen['hypr']:
+        job.step('Your account: Python environments, Hyprland config, launchers, cursors', lambda: backend(job, plan))
+    if job.chosen['cursors']:
+        job.step('Select Alvarium Cursors', lambda: activate_cursors(job))
+    for part, title, action in (('kitty', 'Terminal styling', kitty), ('wallpapers', 'Wallpapers', wallpapers),
+                                ('buds', 'Pixel Buds default output', buds), ('music', 'Music tag editing', music_venv),
+                                ('muse', 'Muse gadget', muse)):
+        if job.chosen[part]:
+            job.step(title, lambda action=action: action(job))
+
+    # System parts. Each existing installer asks for sudo itself.
+    if job.chosen['system']:
+        job.step('Alvarium for every account', lambda: job.sudo([ROOT / 'scripts/install-alvarium-system']))
+    if job.chosen['sddm']:
+        job.step('SDDM login screen', lambda: job.sudo([ROOT / 'scripts/install-sddm']))
+    if job.chosen['login-sync']:
+        job.step('Login screen follows your colors', lambda: login_sync(job))
+    if job.chosen['greeter']:
+        job.step('Alvarium greeter', lambda: job.sudo([ROOT / 'scripts/install-greeter']))
+    if job.chosen['plymouth']:
+        job.step('Boot splash (one-shot boot entry)', lambda: job.sudo([ROOT / 'scripts/install-plymouth-theme']))
+    if job.chosen['kids-reading']:
+        job.step('Kids Space reading', lambda: job.sudo([ROOT / 'scripts/install-kids-reading']))
+    if job.chosen['kids-voice']:
+        job.step('Kids Space voice', lambda: job.sudo([ROOT / 'scripts/install-kids-voice']))
+
+    heading('Dry run done: nothing was changed' if job.dry_run else
+            'Done, with failures' if job.failures else 'Done')
+    for line in job.failures:
+        warn('Failed: ' + line)
+    for line in job.warnings:
+        warn(line)
+    if not job.dry_run and not job.prefix:
+        note('Start Hyprland (or log out and back in). Super+Shift+R reloads Alvarium, Super+L locks.')
+        note('Sign-ins kept in the keyring are not copied: add your calendar in Settings and sign in to Jellyfin again.')
+        if job.chosen['plymouth']:
+            note('The splash is tried on the next boot only. If it works: scripts/install-plymouth-theme --make-default')
+    if job.failures:
+        note('Fix what failed and run scripts/install again; finished steps are skipped.')
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

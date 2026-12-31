@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Runs the Kids Space runtime test against a throwaway settings file, then
+# checks what the setup step saved. KIDS_CAPTURE=<folder> saves screenshots.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.kids-space-runtime-XXXXXX.qml")"
+runtime_dir="$(mktemp -d)"
+config="$runtime_dir/kids-space.json"
+trap 'rm -f "$test_file"; rm -rf "$runtime_dir"' EXIT
+cp "$root/scripts/tests/kids-space-runtime.qml" "$test_file"
+output="$(XDG_RUNTIME_DIR="$runtime_dir" ALVARIUM_KIDS_CONFIG="$config" ALVARIUM_KIDS_WINDOWED=1 ALVARIUM_KIDS_QUIET=1 \
+    QT_QPA_PLATFORM=offscreen timeout 60 quickshell -p "$test_file" 2>&1 || true)"
+if ! grep -q KIDS_SPACE_RUNTIME_PASS <<<"$output"; then
+    grep -E "KIDS_SPACE|ERROR|WARN.*kids|qml:" <<<"$output" | grep -v "QT_QPA\|WAYLAND" >&2 || true
+    echo "kids-space runtime: FAIL" >&2
+    exit 1
+fi
+python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["name"]=="Leo" and data["apps"], data' "$config"
+echo "kids-space runtime: PASS"

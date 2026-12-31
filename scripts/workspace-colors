@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Use a lone workspace window's palette; otherwise use the current wallpaper."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+def single_window_geometry(monitor, clients):
+    workspace_id = monitor.get('specialWorkspace', {}).get('id') or monitor['activeWorkspace']['id']
+    scale = monitor.get('scale', 1) or 1
+    width, height = monitor['width'], monitor['height']
+    if monitor.get('transform', 0) % 2:
+        width, height = height, width
+    mx, my = monitor.get('x', 0), monitor.get('y', 0)
+    right, bottom = mx + width / scale, my + height / scale
+    candidates = []
+    for client in clients:
+        if not client.get('mapped') or client.get('hidden'):
+            continue
+        if client.get('monitor') != monitor['id']:
+            continue
+        if client.get('workspace', {}).get('id') != workspace_id and not client.get('pinned'):
+            continue
+        candidates.append(client)
+    # Count open windows before clipping, including windows obscured by fullscreen.
+    if len(candidates) != 1:
+        return None
+    for client in candidates:
+        x, y = client.get('at', [0, 0])
+        w, h = client.get('size', [0, 0])
+        left, top = max(mx, x), max(my, y)
+        clipped_right, clipped_bottom = min(right, x + w), min(bottom, y + h)
+        cw, ch = int(clipped_right - left), int(clipped_bottom - top)
+        if cw > 0 and ch > 0:
+            return f'{int(left)},{int(top)} {cw}x{ch}'
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--variant', default='tonalspot')
+    parser.add_argument('--contrast', default='0')
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    try:
+        monitors = json.loads(subprocess.run(['hyprctl', '-j', 'monitors'], capture_output=True, text=True, check=True, timeout=5).stdout)
+        monitor = next((m for m in monitors if m.get('focused')), monitors[0])
+        clients = json.loads(subprocess.run(['hyprctl', '-j', 'clients'], capture_output=True, text=True, check=True, timeout=5).stdout)
+        geometry = single_window_geometry(monitor, clients)
+        if geometry is None:
+            result = subprocess.run([str(root / 'scripts/dynamic-colors'), '--source', 'wallpaper',
+                                     '--variant', args.variant, '--contrast', args.contrast],
+                                    capture_output=True, text=True, check=True, timeout=30)
+            print(result.stdout.strip())
+            return
+        with tempfile.TemporaryDirectory(prefix='alvarium-workspace-colors-') as temporary:
+            image = Path(temporary) / 'workspace.png'
+            command = ['grim', '-g', geometry]
+            subprocess.run(command + [str(image)], check=True, timeout=10)
+            result = subprocess.run([str(root / 'scripts/dynamic-colors'), '--source', 'wallpaper',
+                                     '--wallpaper', str(image), '--variant', args.variant,
+                                     '--contrast', args.contrast], capture_output=True, text=True, check=True, timeout=30)
+            data = json.loads(result.stdout)
+            data['wallpaper'] = ''
+            data['source'] = 'workspace'
+            print(json.dumps(data))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as error:
+        raise SystemExit(f'Workspace colors: {error}')
+
+if __name__ == "__main__":
+    main()

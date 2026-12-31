@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Alvarium recording controller; detached worker owns the recorder across QML reloads."""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+
+def dependencies():
+    return {"available": bool(shutil.which("wf-recorder")),
+            "regionAvailable": bool(shutil.which("slurp")),
+            "audioAvailable": bool(shutil.which("pactl")),
+            "microphoneAvailable": bool(shutil.which("pactl"))}
+
+
+class AudioCapture:
+    """Own temporary routing when both device audio and microphone are selected."""
+    def __init__(self):
+        self.modules = []
+
+    def pactl(self, *args):
+        return subprocess.run(["pactl", *args], capture_output=True, text=True,
+                              check=True, timeout=3).stdout.strip()
+
+    def source(self, device_audio, microphone):
+        sources = []
+        if device_audio:
+            sink = self.pactl("get-default-sink")
+            if not sink:
+                raise ValueError("No device audio output is available.")
+            sources.append(sink + ".monitor")
+        if microphone:
+            source = self.pactl("get-default-source")
+            if not source or source.endswith(".monitor"):
+                raise ValueError("No microphone input is available.")
+            sources.append(source)
+        if len(sources) < 2:
+            return sources[0] if sources else ""
+        sink = f"alvarium_recording_{os.getpid()}"
+        self.modules.append(self.pactl("load-module", "module-null-sink", "sink_name=" + sink))
+        for source in sources:
+            self.modules.append(self.pactl("load-module", "module-loopback",
+                                           "source=" + source, "sink=" + sink, "latency_msec=20"))
+        return sink + ".monitor"
+
+    def close(self):
+        for module in reversed(self.modules):
+            try:
+                self.pactl("unload-module", module)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.modules.clear()
+
+
+def runtime_directory():
+    path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/alvarium-{os.getuid()}")) / "alvarium-recording"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def request(path, payload):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
+        connection.connect(str(path))
+        connection.sendall(json.dumps(payload).encode() + b"\n")
+        stream = connection.makefile("rb")
+        return json.loads(stream.readline(65536))
+
+
+def notify(title, body, video=None):
+    if video:
+        subprocess.Popen([sys.executable, str(Path(__file__).with_name("capture-notification")), video, "--video"],
+                         start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if not shutil.which("notify-send"):
+        return
+    def send():
+        command = ["notify-send", "--app-name=Alvarium", "--icon=media-record", "--expire-time=8000"]
+        if video:
+            command += ["--wait", "--action=open=Open video", "--action=folder=Open folder"]
+        command += ["--", title, body]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True)
+            action = result.stdout.strip()
+            if video and action in ("open", "folder"):
+                target = video if action == "open" else str(Path(video).parent)
+                subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    threading.Thread(target=send, daemon=True).start()
+
+
+class Recorder:
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.lock = threading.RLock()
+        self.cancel = threading.Event()
+        self.process = None
+        self.state = {"phase": "idle", "startedAt": 0, "countdown": 0,
+                      "path": "", "error": ""}
+
+    def status(self):
+        with self.lock:
+            return {"ok": True, **self.state, **dependencies()}
+
+    def start(self, options):
+        with self.lock:
+            if self.state["phase"] not in ("idle", "error"):
+                return {"ok": False, "error": "A recording is already in progress."}
+            if not dependencies()["available"]:
+                return {"ok": False, "error": "Install wf-recorder to start recording."}
+            if options.get("mode") not in ("screen", "region"):
+                return {"ok": False, "error": "Choose screen or region capture."}
+            if options["mode"] == "region" and not dependencies()["regionAvailable"]:
+                return {"ok": False, "error": "Install slurp to select a region."}
+            self.cancel.clear()
+            self.state.update(phase="selecting" if options["mode"] == "region" else "countdown",
+                              startedAt=0, countdown=options.get("delay", 3), path="", error="")
+            threading.Thread(target=self.record, args=(options,), daemon=True).start()
+            return self.status()
+
+    def stop(self):
+        with self.lock:
+            self.cancel.set()
+            if self.process and self.process.poll() is None:
+                if self.state["phase"] == "selecting":
+                    self.process.terminate()
+                elif self.state["phase"] != "stopping":
+                    self.state["phase"] = "stopping"
+                    # SIGINT finalizes the video; never kill the encoder on UI reload.
+                    self.process.send_signal(signal.SIGINT)
+            return self.status()
+
+    def record(self, options):
+        video = None
+        log_path = self.runtime / "recorder.log"
+        audio_capture = AudioCapture()
+        try:
+            geometry = options.get("geometry", "")
+            if options["mode"] == "region" and not geometry:
+                with self.lock:
+                    if self.cancel.is_set():
+                        self.state["phase"] = "idle"
+                        return
+                    self.process = subprocess.Popen(["slurp"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                    selector = self.process
+                output, _ = selector.communicate()
+                with self.lock:
+                    self.process = None
+                if selector.returncode or self.cancel.is_set():
+                    with self.lock:
+                        self.state["phase"] = "idle"
+                    return
+                geometry = output.strip()
+            if geometry and not re.fullmatch(r"-?\d+,-?\d+ [1-9]\d*x[1-9]\d*", geometry):
+                raise ValueError("Invalid capture region.")
+            delay = max(0, min(10, int(options.get("delay", 3))))
+            with self.lock:
+                self.state["phase"] = "countdown"
+            for remaining in range(delay, 0, -1):
+                with self.lock:
+                    self.state["countdown"] = remaining
+                if self.cancel.wait(1):
+                    with self.lock:
+                        self.state.update(phase="idle", countdown=0)
+                    return
+            directory = Path(options.get("directory") or Path.home() / "Videos/Recordings").expanduser()
+            directory.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+            video = str(directory / f"Recording_{stamp}.mp4")
+            command = ["wf-recorder", "--file", video, "--codec", "libx264", "--pixel-format", "yuv420p",
+                       "--filter", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "--codec-param", "preset=veryfast",
+                       "--framerate", str(max(1, min(60, int(options.get("fps", 30)))))]
+            if geometry:
+                command += ["--geometry", geometry]
+            elif options.get("output"):
+                command += ["--output", options["output"]]
+            source = audio_capture.source(options.get("audio", False), options.get("microphone", False))
+            if source:
+                command += ["--audio=" + source, "--audio-codec", "aac"]
+            with log_path.open("w") as log:
+                with self.lock:
+                    if self.cancel.is_set():
+                        self.state.update(phase="idle", countdown=0)
+                        return
+                    self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                    encoder = self.process
+                    self.state.update(phase="recording", startedAt=time.time() * 1000, countdown=0, path=video)
+                result = encoder.wait()
+            with self.lock:
+                self.process = None
+            if result not in (0, 128 + signal.SIGINT, -signal.SIGINT) or not Path(video).exists() or Path(video).stat().st_size == 0:
+                raise RuntimeError("Recording failed. See " + str(log_path))
+            with self.lock:
+                self.state.update(phase="idle", startedAt=0, error="")
+            notify("Recording saved", Path(video).name, video)
+        except Exception as error:
+            with self.lock:
+                self.process = None
+                self.state.update(phase="error", startedAt=0, countdown=0, error=str(error))
+            notify("Screen recording failed", str(error))
+        finally:
+            audio_capture.close()
+
+
+def serve(runtime):
+    # Serialize startup so two shells/outputs cannot launch duplicate workers.
+    with (runtime / "worker.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        path = runtime / "control.sock"
+        path.unlink(missing_ok=True)
+        recorder = Recorder(runtime)
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(path))
+            os.chmod(path, 0o600)
+            server.listen(8)
+            while True:
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(3)
+                    try:
+                        payload = json.loads(connection.makefile("rb").readline(65536))
+                        action = payload.get("action")
+                        if action == "start":
+                            result = recorder.start(payload)
+                        elif action == "stop":
+                            result = recorder.stop()
+                        elif action == "status":
+                            result = recorder.status()
+                        else:
+                            result = {"ok": False, "error": "Unknown recording command."}
+                        connection.sendall(json.dumps(result).encode() + b"\n")
+                    except (OSError, ValueError) as error:
+                        try:
+                            connection.sendall(json.dumps({"ok": False, "error": str(error)}).encode() + b"\n")
+                        except OSError:
+                            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("start", "stop", "status", "serve"))
+    parser.add_argument("--mode", choices=("screen", "region"), default="screen")
+    parser.add_argument("--output", default="")
+    parser.add_argument("--geometry", default="", help="Capture region x,y WxH (bypasses slurp)")
+    parser.add_argument("--audio", action="store_true", help="Capture the default output's monitor")
+    parser.add_argument("--microphone", action="store_true", help="Capture the default microphone input")
+    parser.add_argument("--delay", type=int, choices=range(11), default=3)
+    parser.add_argument("--fps", type=int, choices=range(1, 61), default=30)
+    parser.add_argument("--directory", default="")
+    args = parser.parse_args()
+    runtime = runtime_directory()
+    if args.action == "serve":
+        serve(runtime)
+        return
+    payload = vars(args)
+    path = runtime / "control.sock"
+    try:
+        result = request(path, payload)
+    except (OSError, ValueError):
+        if args.action != "start":
+            result = {"ok": True, "phase": "idle", "startedAt": 0, "countdown": 0,
+                      "path": "", "error": "", **dependencies()}
+        else:
+            with (runtime / "worker.log").open("a") as log:
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "serve"],
+                                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            for _ in range(40):
+                time.sleep(0.05)
+                try:
+                    result = request(path, payload)
+                    break
+                except (OSError, ValueError):
+                    continue
+            else:
+                result = {"ok": False, "error": "Could not start the recording service."}
+    print(json.dumps(result))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

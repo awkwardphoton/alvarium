@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Export the SDDM theme to a temporary directory, render every login state
+# offscreen and check for unresolved colors, a missing wallpaper and broken
+# account flows. Screenshots go to OUT_DIR (default /tmp/alvarium-login-render).
+# An optional WALLPAPER replaces the exported one, e.g. to check the clock tone:
+#   scripts/render-login OUT_DIR assets/wallpapers/alvarium-light-1920x1080.png
+# Software rendering skips the blur and shadow effects; everything else matches.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+out="${1:-/tmp/alvarium-login-render}"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$out"
+python3 "$root/scripts/export-sddm-theme" "$work/theme" >/dev/null
+if [[ -n "${2:-}" ]]; then
+    cp -- "$2" "$work/theme/wallpaper.png"
+    sed -i 's/^Wallpaper=.*/Wallpaper=wallpaper.png/' "$work/theme/theme.conf"
+fi
+sed "s#@OUT@#$out/#" "$root/scripts/tests/login-render.qml" > "$work/theme/tst_login_render.qml"
+status=0
+QT_QPA_PLATFORM=offscreen QML_XHR_ALLOW_FILE_READ=1 timeout -k 2 120 \
+    /usr/lib/qt6/bin/qmltestrunner -input "$work/theme/tst_login_render.qml" || status=$?
+printf '\nScreenshots: %s\n' "$out"
+exit "$status"

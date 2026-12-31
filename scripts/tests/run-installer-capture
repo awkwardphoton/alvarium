@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Saves a screenshot of every installer step, as the install ISO shows it
+# (system mode, dry run: nothing is installed), at 1600x900 and 1280x800.
+#   scripts/tests/run-installer-capture DIR
+# It opens a window briefly. The Bluetooth and Wi-Fi steps scan, and the
+# Tailscale step reads `tailscale status`; nothing else touches this computer.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+out="$(realpath -m -- "${1:?a directory for the screenshots}")"
+mkdir -p "$out"
+harness="$(mktemp "$root/.installer-capture-XXXXXX.qml")"
+cp "$root/scripts/tests/installer-capture.qml" "$harness"
+log="$(mktemp)"
+trap 'rm -f "$harness" "$log"; [[ -n "${shell_pid:-}" ]] && kill "$shell_pid" 2>/dev/null || true' EXIT
+ALVARIUM_INSTALLER_MODE=system ALVARIUM_INSTALLER_DRY_RUN=1 INSTALLER_CAPTURE="$out" \
+    quickshell -p "$harness" >"$log" 2>&1 &
+shell_pid=$!
+# Wait for the harness to say it is done, then close it.
+for _ in $(seq 720); do
+    grep -q CAPTURE_DONE "$log" && break
+    kill -0 "$shell_pid" 2>/dev/null || break
+    sleep 0.5
+done
+if ! grep -q CAPTURE_DONE "$log"; then
+    echo "The capture did not finish:" >&2
+    tail -n 30 "$log" >&2
+    exit 1
+fi
+echo "Screenshots in $out"

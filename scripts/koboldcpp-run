@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs KoboldCpp for the Alvarium Assistant (the koboldcpp user unit that
+# scripts/alvarium-install writes): the newest .gguf model in MODELS, on
+# 127.0.0.1:5002, where AssistService.qml expects it.
+#
+#   koboldcpp-run BINARY MODELS cuda|nocuda
+#
+# ALVARIUM_MODEL=/path/to/model.gguf picks a model instead.
+set -euo pipefail
+binary="${1:?binary}" models="${2:?models folder}" build="${3:-nocuda}"
+model="${ALVARIUM_MODEL:-$(ls -t -- "$models"/*.gguf 2>/dev/null | head -n1 || true)}"
+if [[ -z "$model" || ! -f "$model" ]]; then
+    echo "No model yet: put a .gguf file in $models" >&2
+    exit 1
+fi
+gpu=(--usevulkan)
+[[ "$build" == cuda ]] && gpu=(--usecublas)
+exec "$binary" --model "$model" --host 127.0.0.1 --port 5002 --gpulayers 999 --contextsize 8192 --quiet "${gpu[@]}"

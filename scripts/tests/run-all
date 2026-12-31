@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run every scripts/tests/run-*-runtime wrapper and summarize. Some tests need
+# the Wayland session; run this from inside it.
+here="$(dirname -- "${BASH_SOURCE[0]}")"
+failed=()
+for runner in "$here"/run-*-runtime; do
+    name="$(basename "$runner")"
+    if "$runner" >/dev/null 2>"$here/.${name}.err"; then
+        echo "pass  $name"
+    else
+        echo "FAIL  $name"; sed 's/^/      /' "$here/.${name}.err"; failed+=("$name")
+    fi
+    rm -f "$here/.${name}.err"
+done
+echo "${#failed[@]} failed"
+[[ ${#failed[@]} -eq 0 ]]

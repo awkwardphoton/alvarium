@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+exec "$config_dir/scripts/launch-alvarium-app" showcase "$@"

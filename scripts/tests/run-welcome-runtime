@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs the Welcome screen test as "riley" against a throwaway /etc. Needs a
+# Wayland session (its password prompt is a layer-shell window).
+# WELCOME_CAPTURE=<file.png> saves a screenshot.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.welcome-runtime-XXXXXX.qml")"
+fake="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$fake"' EXIT
+cp "$root/scripts/tests/welcome-runtime.qml" "$test_file"
+mkdir -p "$fake/etc"
+printf 'jordan:x:1000:1000:Jordan:/home/jordan:/bin/bash\nadam:x:1001:982:Riley:/home/riley:/bin/bash\n' >"$fake/etc/passwd"
+printf 'wheel:x:998:jordan\n' >"$fake/etc/group"
+output="$(USER=riley ALVARIUM_ACCOUNT_ROOT="$fake" ALVARIUM_ACCOUNT_DRY_RUN=1 ALVARIUM_WELCOME_WINDOWED=1 \
+    timeout 40 quickshell -p "$test_file" 2>&1 || true)"
+if ! grep -q WELCOME_RUNTIME_PASS <<<"$output"; then
+    grep -E "WELCOME|ERROR|caused by|qml:" <<<"$output" >&2 || true
+    echo "welcome runtime: FAIL" >&2
+    exit 1
+fi
+grep -q '"riley": {' "$fake/etc/alvarium/accounts.json"
+echo "welcome runtime: PASS"

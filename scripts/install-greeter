@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Install Alvarium greetd/Quickshell and switch the next boot; never stop this session.
+set -euo pipefail
+if (( EUID != 0 )); then exec sudo -- "$0" "$@"; fi
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+existing=""
+if [[ -e /etc/systemd/system/display-manager.service || -L /etc/systemd/system/display-manager.service ]]; then
+    existing=$(readlink -f /etc/systemd/system/display-manager.service || true)
+    case "${existing##*/}" in sddm.service|greetd.service) ;; *) printf 'Unsupported existing display manager: %s\n' "$existing" >&2; exit 1;; esac
+fi
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+python3 "$root/scripts/export-greeter" "$stage/alvarium"
+# Cage -s keeps text-console recovery available. Greetd uses the distro PAM stack.
+pacman -S --needed greetd cage quickshell qt6-svg
+getent passwd greeter >/dev/null || useradd --system --create-home --home-dir /var/lib/greeter --shell /usr/bin/nologin greeter
+install -d -o greeter -g "$(id -gn greeter)" -m 700 /var/lib/greeter
+backup="/var/backups/alvarium-greeter/$(date +%Y%m%d-%H%M%S)"
+install -d "$backup" /usr/local/share /etc/greetd
+[[ ! -f /etc/greetd/config.toml ]] || cp -a /etc/greetd/config.toml "$backup/config.toml"
+[[ ! -d /usr/local/share/alvarium-greeter ]] || cp -a /usr/local/share/alvarium-greeter "$backup/bundle"
+printf '%s\n' "$existing" > "$backup/previous-display-manager"
+# Replace only the generated greeter bundle, never a user's live shell directory.
+rm -rf /usr/local/share/alvarium-greeter
+cp -a "$stage/alvarium" /usr/local/share/alvarium-greeter
+chown -R root:root /usr/local/share/alvarium-greeter
+chmod -R a+rX /usr/local/share/alvarium-greeter
+cat > /etc/greetd/config.toml <<'CONFIG'
+[terminal]
+vt = 1
+
+[default_session]
+command = "dbus-run-session cage -s -mlast -d -- quickshell -p /usr/local/share/alvarium-greeter/greeter.qml"
+user = "greeter"
+CONFIG
+python3 - <<'PY'
+import tomllib
+with open('/etc/greetd/config.toml', 'rb') as stream:
+    data = tomllib.load(stream)
+assert data['default_session']['user'] == 'greeter'
+assert data['terminal']['vt'] == 1
+PY
+# Change next-boot enablement only. Do not stop SDDM/greetd or restart the desktop.
+if systemctl is-enabled sddm.service >/dev/null 2>&1; then systemctl disable sddm.service; fi
+if ! systemctl enable greetd.service; then
+    if [[ "${existing##*/}" == sddm.service ]]; then systemctl enable sddm.service; fi
+    printf 'Could not enable greetd; restored SDDM enablement where applicable.\n' >&2
+    exit 1
+fi
+printf '\nAlvarium greeter installed and enabled for next boot. Current session unchanged.\n'
+printf 'Backup: %s\n' "$backup"
+printf 'Recovery from Ctrl+Alt+F3: sudo systemctl disable greetd; sudo systemctl enable sddm\n'
+printf 'SDDM remains installed as a fallback. Real login must be tested at the next login.\n'

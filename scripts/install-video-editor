@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p -- "$applications_dir"
+python3 - "$config_dir" "$applications_dir" <<'PY'
+from pathlib import Path
+import sys
+root, applications = map(Path, sys.argv[1:])
+launcher = str(root / "scripts" / "video-editor").replace("\\", "\\\\").replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
+(applications / "org.alvarium.Studio.desktop").write_text(f'''[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Alvarium Studio
+GenericName=Video Editor
+Comment=Edit videos with Alvarium Studio
+Exec="{launcher}" %f
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=video;edit;timeline;movie;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;
+StartupNotify=true
+StartupWMClass=org.alvarium.Studio
+''')
+PY
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$applications_dir" || true

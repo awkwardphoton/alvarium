@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Local file-manager actions. Never overwrites an existing destination."""
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from urllib.parse import urlparse, unquote
+from gi.repository import Gio
+
+
+def path_of(value):
+    parsed = urlparse(str(value))
+    if parsed.scheme:
+        if parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost'):
+            raise ValueError('Only local files and folders are supported.')
+        value = unquote(parsed.path)
+    return Path(os.path.abspath(os.path.expanduser(str(value))))
+
+
+def child(folder, name):
+    if not name or name in ('.', '..') or '/' in name or '\0' in name:
+        raise ValueError('Enter a name without slashes.')
+    target = folder / name
+    if os.path.lexists(target): raise FileExistsError('That name already exists. Choose another name.')
+    return target
+
+
+def clone(source, destination):
+    source_real = source.resolve()
+    if source.is_dir() and not source.is_symlink() and destination.parent.resolve().is_relative_to(source_real):
+        raise ValueError('Cannot copy a folder into itself.')
+    staging = Path(tempfile.mkdtemp(prefix='.alvarium-copy-', dir=destination.parent))
+    temporary = staging / 'item'
+    try:
+        if source.is_symlink(): temporary.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
+        elif source.is_dir(): shutil.copytree(source, temporary, symlinks=True)
+        elif source.is_file(): shutil.copy2(source, temporary)
+        else: raise ValueError('Only regular files, folders and symbolic links can be copied.')
+        Gio.File.new_for_path(str(temporary)).move(Gio.File.new_for_path(str(destination)), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None, None)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def resolve(payload):
+    value = payload.get('value', '')
+    if not value: raise ValueError('Enter a folder path.')
+    if not value.startswith(('file:', '/', '~')): value = str(path_of(payload['base']) / value)
+    folder = path_of(value)
+    if not folder.is_dir(): raise ValueError('Folder not found: ' + str(folder))
+    return {'url':folder.as_uri(), 'path':str(folder)}
+
+
+def inspect(payload):
+    path = path_of(payload['url']); info = path.lstat()
+    gfile = Gio.File.new_for_path(str(path))
+    details = gfile.query_info('standard::content-type,standard::display-name,owner::user', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
+    mime = details.get_content_type() or 'application/octet-stream'
+    apps = [{'id':app.get_id(), 'name':app.get_display_name()} for app in Gio.AppInfo.get_all_for_type(mime) if app.get_id()]
+    return {'name':path.name, 'path':str(path), 'type':Gio.content_type_get_description(mime), 'size':info.st_size,
+        'modified':datetime.fromtimestamp(info.st_mtime).strftime('%d %b %Y %H:%M'), 'permissions':stat.filemode(info.st_mode),
+        'owner':details.get_attribute_string('owner::user') or '', 'apps':apps}
+
+
+def act(operation, payload):
+    if operation == 'resolve': return resolve(payload)
+    if operation == 'inspect': return inspect(payload)
+    if operation == 'trash-many':
+        sources = [path_of(url) for url in dict.fromkeys(payload['urls'])]
+        sources = [source for source in sources if not any(parent != source and parent.is_dir() and source.is_relative_to(parent) for parent in sources)]
+        for source in sources: source.lstat()
+        done = 0
+        try:
+            for source in sources:
+                Gio.File.new_for_path(str(source)).trash(None)
+                done += 1
+        except Exception as error:
+            raise RuntimeError(f'{done} of {len(sources)} items moved to Trash. {error}') from error
+        return {'message':f'{done} item(s) moved to Trash.'}
+
+    if operation == 'pin-folders':
+        folders = [path_of(url) for url in dict.fromkeys(payload['urls'])]
+        if not folders or any(not folder.is_dir() for folder in folders):
+            raise ValueError('Drop folders onto the sidebar to pin them.')
+        return {'places':[{'name':folder.name or '/', 'path':str(folder), 'icon':'folder'} for folder in folders]}
+
+    if operation == 'open-with':
+        app = Gio.DesktopAppInfo.new(payload['appId'])
+        if app is None: raise ValueError('Application is no longer installed.')
+        app.launch([Gio.File.new_for_path(str(path_of(payload['url'])))], None)
+        return {}
+    if operation == 'clipboard':
+        urls = payload['urls']
+        subprocess.run(['wl-copy', '--type', 'text/uri-list'], input=('\r\n'.join(urls)+'\r\n').encode(),check=True,timeout=5)
+        return {}
+    if operation in ('paste', 'drop'):
+        try:
+            if operation == 'drop':
+                urls = payload.get('urls', [])
+            else:
+                result = subprocess.run(['wl-paste','--no-newline','--type','text/uri-list'],capture_output=True,check=True,timeout=3)
+                urls = [line.strip() for line in result.stdout.decode().splitlines() if line.strip() and not line.startswith('#')]
+        except (subprocess.CalledProcessError, UnicodeError): raise ValueError('The clipboard does not contain files.')
+        if not urls: raise ValueError('The clipboard does not contain files.')
+        destination = path_of(payload['folder'])
+        sources = [path_of(url) for url in dict.fromkeys(urls)]
+        sources = [source for source in sources if not any(parent != source and parent.is_dir() and not parent.is_symlink() and source.is_relative_to(parent) for parent in sources)]
+        moving = payload.get('cut',False) and urls == payload.get('urls',[])
+        # Check every destination before changing anything. Existing files are never replaced.
+        targets = [(source, child(destination, source.name)) for source in sources]
+        if len({str(target) for _,target in targets}) != len(targets): raise ValueError('Clipboard entries have conflicting names.')
+        done = 0
+        try:
+            for source,target in targets:
+                if moving:
+                    if source.is_dir() and not source.is_symlink() and target.parent.resolve().is_relative_to(source.resolve()): raise ValueError('Cannot move a folder into itself.')
+                    Gio.File.new_for_path(str(source)).move(Gio.File.new_for_path(str(target)), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None, None)
+                else: clone(source,target)
+                done += 1
+        except Exception as error:
+            raise RuntimeError(f'{done} of {len(targets)} items completed. {error}') from error
+        return {'message':f'{done} item(s) ' + ('moved.' if moving else 'copied.'), 'moved':moving}
+    folder = path_of(payload.get('folder', '/'))
+    if operation == 'new-folder': child(folder,payload['name']).mkdir(); return {'message':'Folder created.'}
+    if operation == 'new-file':
+        with child(folder,payload['name']).open('x'): pass
+        return {'message':'File created.'}
+    source = path_of(payload['url'])
+    if operation == 'rename':
+        target = child(source.parent,payload['name'])
+        Gio.File.new_for_path(str(source)).move(Gio.File.new_for_path(str(target)), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None, None)
+        return {'message':'Renamed.', 'url':target.as_uri()}
+    if operation == 'duplicate':
+        for index in range(1,10001):
+            name = source.stem + (' copy' if index == 1 else f' copy {index}') + source.suffix if source.is_file() and not source.is_symlink() else source.name + (' copy' if index == 1 else f' copy {index}')
+            if not os.path.lexists(source.parent/name): break
+        else: raise ValueError('Could not choose a free copy name.')
+        clone(source,source.parent/name)
+        return {'message':'Duplicate created.'}
+    if operation == 'trash':
+        Gio.File.new_for_path(str(source)).trash(None)
+        return {'message':'Moved to Trash.'}
+    raise ValueError('Unknown file operation.')
+
+
+if __name__ == '__main__':
+    try: print(json.dumps({'ok':True, **act(sys.argv[1], json.loads(sys.argv[2]))}))
+    except Exception as error: print(json.dumps({'ok':False, 'error':str(error)}))

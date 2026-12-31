@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Build a standalone, system-installable Alvarium Quickshell greeter bundle."""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from urllib.parse import unquote, urlparse
+
+root = Path(__file__).resolve().parent.parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('destination', type=Path)
+parser.add_argument('--user', default=os.environ.get('SUDO_USER') or os.environ.get('USER'), help='Owner of this Alvarium configuration; profile is applied only to this account')
+args = parser.parse_args()
+dest = args.destination.resolve()
+# Reuse the asset/token exporter shared with the SDDM fallback.
+subprocess.run([str(root / 'scripts/export-sddm-theme'), str(dest)], check=True)
+for name in ('Main.qml', 'Preview.qml', 'metadata.desktop', 'theme.conf'):
+    (dest / name).unlink()
+shutil.copytree(root / 'greeter', dest / 'greeter', ignore=shutil.ignore_patterns('tests', '__pycache__', '*.pyc'))
+for name in ('greeter.qml', 'greeter-preview.qml'):
+    shutil.copy2(root / name, dest / name)
+config = {'wallpaper': 'wallpaper.png' if (dest / 'wallpaper.png').is_file() else '', 'profiles': {}}
+# Public avatar copies avoid granting the system greeter access to private homes.
+spec = importlib.util.spec_from_file_location('alvarium_greeter_data', root / 'greeter/data.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+faces = dest / 'assets/users'
+faces.mkdir()
+profile_spec = importlib.util.spec_from_file_location('alvarium_login_profile', root / 'greeter/profile.py')
+profile_module = importlib.util.module_from_spec(profile_spec)
+profile_spec.loader.exec_module(profile_module)
+profile = profile_module.configured_profile(root)
+for account in module.accounts():
+    if account['name'] == args.user:
+        if profile['displayName']:
+            config['profiles'][account['name']] = {'displayName': profile['displayName']}
+        if profile['image']:
+            account['icon'] = profile['image'].as_uri()
+    if account['icon']:
+        image = Path(unquote(urlparse(account['icon']).path))
+        try:
+            if image.stat().st_size <= 10 * 1024 * 1024:
+                shutil.copyfile(image, faces / (account['name'] + '.face'))
+        except OSError:
+            pass
+(dest / 'greeter-config.json').write_text(json.dumps(config))
+print(dest)

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file=$(mktemp "$root/.greeter-auth-XXXXXX.qml")
+runtime_dir=$(mktemp -d)
+log=$(mktemp)
+trap 'rm -f "$test_file" "$log"; rm -rf "$runtime_dir"' EXIT
+cp "$root/greeter/tests/auth-runtime.qml" "$test_file"
+XDG_RUNTIME_DIR="$runtime_dir" QT_QPA_PLATFORM=offscreen timeout -k 2 12 quickshell -p "$test_file" > "$log" 2>&1
+cat "$log"
+rg -q ALVARIUM_GREETD_AUTH_PASS "$log"
+! rg -q 'FAIL!|Failed to load configuration' "$log"

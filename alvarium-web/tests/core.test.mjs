@@ -1,0 +1,10 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {tokens} from '../dist/tokens.js';
+import {springAt} from '../dist/spring.js';
+const css=readFileSync(new URL('../dist/tokens.css',import.meta.url),'utf8');
+test('every palette role survives CSS generation',()=>{for(const scheme of Object.values(tokens.colors))for(const [role,value] of Object.entries(scheme))assert.ok(css.includes(`--sx-${role.replaceAll('_','-')}: ${value};`));});
+test('responsive thresholds track canonical tokens',()=>{for(const key of ['mediumWidth','expandedWidth'])assert.ok(css.includes(`max-width:${tokens.layout[key]-.02}px`));});
+test('physical springs start at origin and settle at target',()=>{for(const damping of [.5,1,1.5]){assert.ok(Math.abs(springAt(0,{from:3,to:7,damping})-3)<1e-9);assert.ok(Math.abs(springAt(5,{from:3,to:7,damping})-7)<.001);}});
+test('all CSS custom properties have definitions',()=>{const component=readFileSync(new URL('../dist/alvarium.css',import.meta.url),'utf8');const all=css+component;const definitions=new Set([...all.matchAll(/(--sx-[\w-]+)\s*:/g)].map(m=>m[1]));for(const m of all.matchAll(/var\((--sx-[\w-]+)\s*([,)])/g))if(m[2]===')')assert.ok(definitions.has(m[1]),m[1]);});

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+pkg-config --exists mpv Qt6Quick Qt6OpenGL || {
+    printf 'Alvarium Player requires mpv and Qt 6 development files.\n' >&2
+    exit 1
+}
+native_dir="$config_dir/modules/player/native"
+cmake -S "$native_dir" -B "$native_dir/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$native_dir/build" --parallel 2

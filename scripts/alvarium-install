@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""The Alvarium installer's backend, run by the installer window as you.
+
+  alvarium-install check [--prefix DIR]
+      Prints one JSON object: packages and whether each is installed, your
+      Hyprland config, Python environments, your profile, other accounts and
+      the login screen.
+  alvarium-install run --plan JSON [--dry-run] [--prefix DIR] [--skip ID,...]
+      Carries out the plan the window built, streaming JSON lines
+      (see scripts/alvarium_install.py). Root work is handed in one batch to
+      scripts/alvarium-install-root through pkexec, so there is one password
+      prompt; everything else runs here as you.
+
+--dry-run changes nothing and says what each step would do. --prefix DIR
+puts everything written to your home (Hyprland config, launchers, cursors,
+profile, settings and Python environments) under DIR instead, and turns root
+work into a dry run, so the installer can be tried without touching the
+running desktop.
+"""
+import argparse
+from datetime import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# An XKB layout, variant or options value: us, intl, us,gr, grp:alt_shift_toggle.
+XKB_VALUE = re.compile(r'^[a-z0-9_,:()+-]*$')
+from alvarium_install import (LAUNCHERS, LOGIN_CHOICES, LOGIN_PACKAGES, PACKAGE_NAMES, PACKAGES, USER_NAME,
+                           VENVS, emit, fail, log, valid_display_name)
+
+ROOT = Path(__file__).resolve().parent.parent
+ROOT_HELPER = ROOT / 'scripts/alvarium-install-root'
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+# KoboldCpp's own release builds: CUDA for NVIDIA cards, Vulkan/CPU otherwise.
+KOBOLDCPP_URL = 'https://github.com/LostRuins/koboldcpp/releases/latest/download/'
+KOBOLDCPP_BUILDS = {'cuda': 'koboldcpp-linux-x64', 'nocuda': 'koboldcpp-linux-x64-nocuda'}
+
+
+class Paths:
+    """Where your files go: your home, or under --prefix."""
+    def __init__(self, prefix):
+        self.prefix = Path(prefix).resolve() if prefix else None
+        home = self.prefix or Path.home()
+        env = os.environ
+        self.home = home
+        self.config = home / '.config' if self.prefix else Path(env.get('XDG_CONFIG_HOME') or home / '.config')
+        self.data = home / '.local/share' if self.prefix else Path(env.get('XDG_DATA_HOME') or home / '.local/share')
+        self.hypr = self.config / 'hypr/hyprland.lua'
+        self.settings = home / 'alvarium-settings.json' if self.prefix else ROOT / 'settings.json'
+        self.avatar = self.data / 'alvarium/avatar.png'
+        self.face = home / '.face'
+        self.venvs = home / 'alvarium-venvs' if self.prefix else ROOT
+        self.koboldcpp = self.data / 'alvarium/koboldcpp'
+        self.models = self.data / 'alvarium/models'
+
+    def env(self):
+        """Environment for the per-app installers, so they write here too."""
+        env = dict(os.environ)
+        if self.prefix:
+            env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.config), XDG_DATA_HOME=str(self.data))
+        return env
+
+
+def installed_packages():
+    try:
+        out = subprocess.run(['pacman', '-Qq'], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return set(out.split())
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def hypr_state(path):
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return 'other'
+    return 'alvarium' if f'{ROOT}/shell.qml' in text else 'other'
+
+
+def other_accounts(me):
+    result = []
+    for entry in pwd.getpwall():
+        if 1000 <= entry.pw_uid < 60000 and entry.pw_name != me and not entry.pw_shell.endswith(('nologin', 'false')):
+            result.append({'user': entry.pw_name, 'fullName': entry.pw_gecos.split(',')[0] or entry.pw_name})
+    return sorted(result, key=lambda account: account['user'])
+
+
+def display_manager():
+    link = Path('/etc/systemd/system/display-manager.service')
+    if not (link.exists() or link.is_symlink()):
+        return ''
+    return os.path.realpath(link).rsplit('/', 1)[-1].removesuffix('.service')
+
+
+def check(paths):
+    me = pwd.getpwuid(os.getuid())
+    installed = installed_packages()
+    shell = read_json(paths.settings).get('lockscreen', {})
+    face = paths.avatar if paths.avatar.is_file() else paths.face if paths.face.is_file() else None
+    return {
+        'root': str(ROOT),
+        'prefix': str(paths.prefix or ''),
+        'pacman': installed is not None,
+        'packages': [{'name': name, 'group': group, 'purpose': purpose,
+                      'installed': installed is not None and name in installed}
+                     for name, group, purpose in PACKAGES],
+        'hypr': {'path': str(paths.hypr), 'state': hypr_state(paths.hypr)},
+        'venvs': [{'id': key, 'path': str(paths.venvs / directory), 'purpose': purpose,
+                   'ready': (paths.venvs / directory / 'bin/python').exists()}
+                  for key, (directory, _, purpose) in VENVS.items()],
+        'user': {'user': me.pw_name, 'fullName': me.pw_gecos.split(',')[0],
+                 'shellName': shell.get('userName', ''), 'shellImage': shell.get('userImage', ''),
+                 'face': str(face or '')},
+        'accounts': other_accounts(me.pw_name),
+        'displayManager': display_manager(),
+        'installed': {'system': Path('/opt/alvarium/shell.qml').exists(),
+                      'sddm': Path('/usr/share/sddm/themes/alvarium').is_dir(),
+                      'greeter': Path('/usr/local/share/alvarium-greeter').is_dir(),
+                      'loginSync': Path('/etc/sudoers.d/alvarium-sddm-sync').exists()},
+    }
+
+
+# ---- The plan --------------------------------------------------------------
+
+def validate_plan(plan, accounts):
+    if not isinstance(plan, dict):
+        raise ValueError('The plan must be an object')
+    packages = plan.get('packages', [])
+    if not isinstance(packages, list) or not set(packages) <= PACKAGE_NAMES:
+        raise ValueError('Unknown package in the plan')
+    if not set(plan.get('venvs', [])) <= set(VENVS):
+        raise ValueError('Unknown Python environment in the plan')
+    if plan.get('hypr', 'keep') not in {'keep', 'write', 'replace'}:
+        raise ValueError('Unknown Hyprland choice')
+    keyboard = plan.get('keyboard') or {}
+    if not isinstance(keyboard, dict) or not all(isinstance(keyboard.get(key, ''), str) and XKB_VALUE.match(keyboard.get(key, ''))
+                                                 for key in ('layout', 'variant', 'options')):
+        raise ValueError('Unknown keyboard layout')
+    if plan.get('login', 'none') not in LOGIN_CHOICES:
+        raise ValueError('Unknown login screen choice')
+    profile = plan.get('profile') or {}
+    if profile.get('name') and not valid_display_name(profile['name']):
+        raise ValueError('Names cannot contain : , = or \\')
+    if profile.get('image'):
+        image = Path(profile['image'])
+        if image.is_symlink() or not image.is_file() or image.read_bytes()[:8] != PNG_MAGIC:
+            raise ValueError('The profile photo was not prepared')
+    assistant = plan.get('assistant') or {}
+    if assistant.get('enabled') and assistant.get('build') not in KOBOLDCPP_BUILDS:
+        raise ValueError('Unknown KoboldCpp build')
+    muse = plan.get('muse') or {}
+    if muse.get('tokenFile') and not Path(muse['tokenFile']).is_file():
+        raise ValueError('The Muse token was not prepared')
+    children = (plan.get('system') or {}).get('children', [])
+    if not all(isinstance(user, str) and USER_NAME.match(user) and user in accounts for user in children):
+        raise ValueError('Child accounts must be existing accounts')
+    return plan
+
+
+def root_plan(plan):
+    """The part of the plan scripts/alvarium-install-root carries out."""
+    packages = list(dict.fromkeys(plan.get('packages', []) + LOGIN_PACKAGES.get(plan.get('login', 'none'), [])))
+    installed = installed_packages()
+    if installed is not None:
+        packages = [name for name in packages if name not in installed]
+    profile = plan.get('profile') or {}
+    system = plan.get('system') or {}
+    return {
+        'packages': packages,
+        'system': bool(system.get('enabled')),
+        'children': system.get('children', []),
+        'login': plan.get('login', 'none'),
+        'loginSync': bool(plan.get('loginSync')) and plan.get('login') == 'sddm',
+        'account': {'name': profile.get('name', ''), 'image': profile.get('image', '')} if profile.get('system') else None,
+    }
+
+
+def user_tasks(plan, paths):
+    tasks = []
+    for key in plan.get('venvs', []):
+        tasks.append((f'venv-{key}', f'Set up {VENVS[key][0]} ({VENVS[key][2].lower()})', lambda job, key=key: venv(job, key)))
+    if plan.get('hypr') in {'write', 'replace'}:
+        title = 'Replace your Hyprland config' if plan['hypr'] == 'replace' else 'Write a Hyprland config'
+        tasks.append(('hypr', title, lambda job: hypr(job, plan['hypr'], plan.get('keyboard'))))
+    if plan.get('launchers'):
+        tasks.append(('launchers', 'Add Alvarium apps to your app launcher', launchers))
+    if plan.get('cursors'):
+        tasks.append(('cursors', 'Install Alvarium Cursors', cursors))
+    profile = plan.get('profile') or {}
+    if profile.get('name') or profile.get('image'):
+        tasks.append(('profile', 'Set your name and photo in Alvarium', lambda job: set_profile(job, profile)))
+    if (plan.get('assistant') or {}).get('enabled'):
+        tasks.append(('assistant', 'Download KoboldCpp for the Alvarium Assistant', lambda job: assistant(job, plan['assistant'])))
+    if (plan.get('muse') or {}).get('enabled'):
+        tasks.append(('muse', 'Set up the Muse gadget', lambda job: muse(job, plan['muse'])))
+    if plan.get('loginSync') and plan.get('login') == 'sddm':
+        tasks.append(('login-sync', 'Keep the login screen in step with your colors', login_sync))
+    return tasks
+
+
+def root_titles(plan):
+    titles = []
+    if plan['packages']:
+        titles.append(('packages', f'Install {len(plan["packages"])} packages'))
+    if plan['system']:
+        titles.append(('system', 'Install Alvarium for every account'))
+    if plan['login'] == 'sddm':
+        titles.append(('login', 'Set up the SDDM login screen'))
+    elif plan['login'] == 'greeter':
+        titles.append(('login', 'Set up the Alvarium greeter'))
+    if plan['loginSync']:
+        titles.append(('login-sync-system', 'Let the login screen follow your colors'))
+    if plan['account']:
+        titles.append(('account', 'Set your account picture and full name'))
+    return titles
+
+
+# ---- Your tasks -------------------------------------------------------------
+
+class Job:
+    def __init__(self, task, paths, dry_run):
+        self.task, self.paths, self.dry_run = task, paths, dry_run
+
+    def log(self, text):
+        log(self.task, text)
+
+    def run(self, command, **kwargs):
+        """Runs a command, streaming its output; raises when it fails."""
+        self.log('$ ' + ' '.join(str(part) for part in command))
+        if self.dry_run:
+            return
+        process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True, env=kwargs.pop('env', self.paths.env()), **kwargs)
+        for line in process.stdout:
+            self.log(line.rstrip('\n'))
+        if process.wait():
+            raise RuntimeError(f'{Path(str(command[0])).name} exited with {process.returncode}')
+
+    def write(self, path, data, mode=0o644):
+        self.log(f'Write {path}')
+        if self.dry_run:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(data if isinstance(data, bytes) else data.encode())
+            os.chmod(temporary, mode)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def venv(job, key):
+    directory, requirements, _ = VENVS[key]
+    target = job.paths.venvs / directory
+    if not (target / 'bin/python').exists():
+        job.run([sys.executable, '-m', 'venv', target])
+    job.run([target / 'bin/pip', 'install', '--disable-pip-version-check', '-r', ROOT / requirements])
+
+
+def generated_hypr_config(keyboard=None):
+    lines = (ROOT / 'session/adult.lua').read_text().splitlines(keepends=True)
+    # Drop the template's own header comment.
+    while lines and lines[0].startswith('--'):
+        lines.pop(0)
+    header = (f'-- Hyprland config for Alvarium, written by the Alvarium installer from\n'
+              f'-- {ROOT}/session/adult.lua. Edit freely; the installer only replaces\n'
+              f'-- it when asked, and keeps a backup.\n')
+    text = header + ''.join(lines).replace('/opt/alvarium', str(ROOT))
+    # The keyboard chosen in the installer, in place of the template's US layout.
+    for key in ('layout', 'variant', 'options'):
+        if (keyboard or {}).get(key):
+            text = re.sub(rf'(\bkb_{key}\s*=\s*)"[^"]*"', lambda match: f'{match.group(1)}"{keyboard[key]}"', text, count=1)
+    return text
+
+
+def hypr(job, choice, keyboard=None):
+    target = job.paths.hypr
+    generated = generated_hypr_config(keyboard)
+    if target.exists():
+        if target.read_text() == generated:
+            job.log(f'{target} is already up to date.')
+            return
+        if choice != 'replace':
+            job.log(f'{target} already exists; leaving it alone.')
+            return
+        backup = target.with_name(f'{target.name}.alvarium-backup-{datetime.now():%Y%m%d-%H%M%S}')
+        job.log(f'Back up {target} to {backup}')
+        if not job.dry_run:
+            shutil.copy2(target, backup)
+    job.write(target, generated)
+    job.log('Hyprland reads it at its next start. Super+L locks, Super+Shift+R reloads Alvarium.')
+
+
+def launchers(job):
+    for script in LAUNCHERS:
+        # A checkout may not have every app yet.
+        if not (ROOT / 'scripts' / script).exists():
+            job.log(f'Skipping {script}: not in this checkout.')
+            continue
+        job.run([ROOT / 'scripts' / script])
+
+
+def cursors(job):
+    job.run([ROOT / 'scripts/install-cursor-theme', '--prefix', job.paths.data / 'icons'])
+
+
+def assistant(job, choice):
+    """KoboldCpp and a koboldcpp user unit; the model is yours to add later."""
+    binary = job.paths.koboldcpp / 'koboldcpp'
+    job.log(f'Download {KOBOLDCPP_BUILDS[choice["build"]]} to {binary}')
+    if not job.dry_run:
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        job.paths.models.mkdir(parents=True, exist_ok=True)
+    job.run(['curl', '-fL', '--no-progress-meter', '--retry', '3', '-o', f'{binary}.partial',
+             KOBOLDCPP_URL + KOBOLDCPP_BUILDS[choice['build']]])
+    if not job.dry_run:
+        os.chmod(f'{binary}.partial', 0o755)
+        os.replace(f'{binary}.partial', binary)
+    unit = (f'[Unit]\n'
+            f'Description=KoboldCpp for the Alvarium Assistant (scripts/koboldcpp-run)\n'
+            f'# Starts only once there is a model in {job.paths.models}.\n'
+            f'ConditionPathExistsGlob={job.paths.models}/*.gguf\n\n'
+            f'[Service]\n'
+            f'ExecStart={ROOT}/scripts/koboldcpp-run {binary} {job.paths.models} {choice["build"]}\n'
+            f'Restart=on-failure\nRestartSec=10\nTimeoutStopSec=30\n')
+    job.write(job.paths.config / 'systemd/user/koboldcpp.service', unit)
+    job.log(f'Put a .gguf model in {job.paths.models}; the Assistant starts KoboldCpp when it needs it.')
+
+
+def muse(job, choice):
+    job.run([ROOT / 'scripts/muse-gadget', 'setup'])
+    token_file = choice.get('tokenFile')
+    if not token_file:
+        job.log('Add your SDK token from gadgets.muse.ai later: scripts/muse-gadget token')
+        return
+    job.log('Save your Muse SDK token')
+    try:
+        if not job.dry_run:
+            token = Path(token_file).read_text()
+            result = subprocess.run([ROOT / 'scripts/muse-gadget', 'token'], input=token, text=True,
+                                    capture_output=True, env=job.paths.env())
+            job.log((result.stdout + result.stderr).strip())
+            if result.returncode:
+                raise RuntimeError('The Muse SDK token was not accepted')
+    finally:
+        if not job.dry_run:
+            Path(token_file).unlink(missing_ok=True)
+    job.log('Pair your phone after the first start: scripts/muse-gadget pair')
+
+
+def load_settings_validator():
+    loader = importlib.machinery.SourceFileLoader('alvarium_save_settings', str(ROOT / 'scripts/save-settings'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.validate
+
+
+def set_profile(job, profile):
+    changes = {}
+    if profile.get('image'):
+        data = Path(profile['image']).read_bytes()
+        job.write(job.paths.avatar, data)
+        # ~/.face is where login screens and other desktops look for you.
+        job.write(job.paths.face, data)
+        changes['userImage'] = str(job.paths.avatar)
+    if profile.get('name'):
+        changes['userName'] = profile['name']
+    # Only the keys changed here are checked; the rest of the file is kept as it is.
+    load_settings_validator()({'lockscreen': changes})
+    settings = read_json(job.paths.settings)
+    settings['lockscreen'] = {**(settings.get('lockscreen') or {}), **changes}
+    job.write(job.paths.settings, json.dumps(settings, indent=2) + '\n')
+
+
+def login_sync(job):
+    units = job.paths.config / 'systemd/user'
+    for name in ('alvarium-login-sync.path', 'alvarium-login-sync.service'):
+        job.write(units / name, (ROOT / 'sddm/systemd' / name).read_bytes())
+    if job.paths.prefix:
+        job.log('Test prefix: not enabling the systemd units.')
+        return
+    if os.environ.get('ALVARIUM_INSTALL_OFFLINE') == '1':
+        # Installing from the Alvarium ISO: no user session to talk to yet, so
+        # enable the watcher the way systemctl would, and sync at first login.
+        wants = units / 'default.target.wants'
+        job.log(f'Link {wants}/alvarium-login-sync.path')
+        if not job.dry_run:
+            wants.mkdir(parents=True, exist_ok=True)
+            link = wants / 'alvarium-login-sync.path'
+            link.unlink(missing_ok=True)
+            link.symlink_to(units / 'alvarium-login-sync.path')
+        return
+    job.run(['systemctl', '--user', 'daemon-reload'])
+    job.run(['systemctl', '--user', 'enable', '--now', 'alvarium-login-sync.path'])
+    job.run([ROOT / 'scripts/sync-login-theme', '--force'])
+
+
+# ---- Running ----------------------------------------------------------------
+
+def run_root(plan, dry_run, skip):
+    """Hands the root part to the root helper and relays its events."""
+    command = [str(ROOT_HELPER), json.dumps(plan)]
+    if skip:
+        command += ['--skip', ','.join(skip)]
+    if dry_run:
+        command.append('--dry-run')
+    elif os.environ.get('ALVARIUM_INSTALL_ELEVATE') == 'sudo':
+        # The Alvarium install ISO runs this in arch-chroot, where there is no
+        # polkit agent; scripts/alvarium-install-system grants sudo for the install.
+        command[:0] = ['sudo', '-n']
+    else:
+        command.insert(0, 'pkexec')
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True)
+    except OSError as error:
+        return False, f'Could not ask for the administrator password: {error}'
+    failure = ''
+    for line in process.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            log('root', line.rstrip('\n'))
+            continue
+        if event.get('type') == 'finished':
+            failure = '' if event.get('ok') else event.get('message', '')
+            continue
+        print(json.dumps(event), flush=True)
+    code = process.wait()
+    if code == 0:
+        return True, ''
+    if code == 126 and not failure:
+        return False, 'The administrator password was not given.'
+    if code == 127 and not failure:
+        return False, 'Not authorized. Is a polkit agent running?'
+    return False, failure or f'The root helper exited with {code}'
+
+
+def run(args, paths):
+    me = pwd.getpwuid(os.getuid()).pw_name
+    plan = validate_plan(json.loads(args.plan), {account['user'] for account in other_accounts(me)})
+    skip = set(filter(None, (args.skip or '').split(',')))
+    dry_run = args.dry_run
+    privileged = root_plan(plan)
+    tasks = [(task, title, True) for task, title in root_titles(privileged)]
+    tasks += [(task, title, False) for task, title, _ in user_tasks(plan, paths)]
+    emit('plan', tasks=[{'id': task, 'title': title, 'root': is_root} for task, title, is_root in tasks],
+         dryRun=dry_run, prefix=str(paths.prefix or ''))
+    if any(is_root and task not in skip for task, _, is_root in tasks):
+        # A test prefix never touches the system.
+        ok, message = run_root(privileged, dry_run or bool(paths.prefix), skip)
+        if not ok:
+            fail(message)
+    for task, title, action in user_tasks(plan, paths):
+        if task in skip:
+            continue
+        emit('task', id=task, state='running')
+        try:
+            action(Job(task, paths, dry_run))
+        except Exception as error:  # noqa: BLE001 - reported to the window
+            log(task, str(error))
+            emit('task', id=task, state='failed')
+            fail(f'{title}: {error}')
+        emit('task', id=task, state='done')
+    if dry_run:
+        message = 'Dry run complete. Nothing was changed.'
+    elif paths.prefix:
+        message = f'Test install complete. Your files are in {paths.prefix}; nothing else was changed.'
+    else:
+        message = 'Alvarium is installed.'
+    emit('finished', ok=True, message=message)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=['check', 'run', 'hypr-preview'])
+    parser.add_argument('--plan')
+    parser.add_argument('--skip')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--prefix')
+    args = parser.parse_args()
+    paths = Paths(args.prefix)
+    if args.command == 'check':
+        print(json.dumps(check(paths)))
+    elif args.command == 'hypr-preview':
+        sys.stdout.write(generated_hypr_config())
+    else:
+        if not args.plan:
+            parser.error('run needs --plan')
+        try:
+            run(args, paths)
+        except (ValueError, OSError) as error:
+            fail(str(error))
+
+
+if __name__ == '__main__':
+    main()

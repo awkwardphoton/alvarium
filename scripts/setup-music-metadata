@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 -m venv --system-site-packages "$config_dir/modules/music/.venv"
+exec "$config_dir/modules/music/.venv/bin/pip" install -r "$config_dir/modules/music/metadata-requirements.txt"

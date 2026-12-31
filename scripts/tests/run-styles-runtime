@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.styles-runtime-XXXXXX.qml")"
+runtime_dir="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$runtime_dir"' EXIT
+cp "$root/scripts/tests/styles-runtime.qml" "$test_file"
+XDG_RUNTIME_DIR="$runtime_dir" QT_QPA_PLATFORM=offscreen timeout 15 quickshell -p "$test_file"

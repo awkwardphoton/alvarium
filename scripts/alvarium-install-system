@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""The Alvarium installer's backend on the Alvarium install ISO, run as root.
+
+  alvarium-install-system check
+      Prints one JSON object: the disks Arch can go on, UEFI or BIOS, the
+      graphics card, time zones and the optional parts.
+  alvarium-install-system run --plan - [--skip ID,...] [--dry-run]
+      Reads the plan the installer window built from stdin (it holds the
+      password, so it never goes on a command line), then:
+        1. archinstall, silently, from a generated config: erases the chosen
+           disk, installs Arch with every Alvarium package, the boot loader and
+           your account;
+        2. copies this Alvarium checkout to ~/.config/alvarium on the new system,
+           writes the firewall (system/nftables.conf: inbound only over
+           Tailscale, plus LAN casting) and, if you signed in to Tailscale in
+           the installer, moves that Tailscale node to the new system;
+        3. runs scripts/alvarium-install there as you, in arch-chroot, with a
+           sudo rule that lasts only for the install;
+        4. unmounts the new system.
+      Progress goes to stdout in the JSON lines of scripts/alvarium_install.py.
+
+It only ever writes to the disk named in the plan, and only after the window
+asked you to confirm erasing it. --dry-run prints the archinstall config
+(without the password) and every command instead of running them.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from alvarium_install import LOGIN_PACKAGES, PACKAGE_NAMES, PACKAGES, USER_NAME, VENVS, emit, fail, log, valid_display_name  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+TARGET = Path('/mnt')
+MIB = 1024 * 1024
+MIN_DISK = 24 * 1024 * MIB
+# A separate /home is offered from this size. / then gets about 30% of the
+# disk, between ROOT_WITH_HOME_MIN and ROOT_WITH_HOME_MAX, and /home the rest.
+SEPARATE_HOME_MIN = 64 * 1024 * MIB
+ROOT_WITH_HOME_MIN = 32 * 1024
+ROOT_WITH_HOME_MAX = 128 * 1024
+HOSTNAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+# Sorted last: sudo uses the last matching rule, and archinstall's own
+# sudoers.d/00_<login> (password required) must not override this one.
+SUDOERS = 'etc/sudoers.d/zz-alvarium-installer'
+TAILSCALE_STATE = Path('/var/lib/tailscale')
+# Always on the new system: Tailscale is how you reach it, and the firewall
+# keeps everything else out. base-devel builds the colors venv's
+# material-color-utilities (C++), and AUR packages later.
+SYSTEM_PACKAGES = ['mesa', 'sudo', 'tailscale', 'nftables', 'base-devel', 'git', 'github-cli', 'plymouth', 'librsvg']
+# Where Alvarium releases come from. The repository is public, so releases are
+# listed and cloned without signing in; the installer puts the chosen release on
+# the new system as a git checkout, so it can update later. A GitHub sign-in is
+# optional and only kept for your own use of gh and git.
+GITHUB_REPO = os.environ.get('ALVARIUM_REPO', 'awkwardphoton/alvarium')
+GITHUB_URL = os.environ.get('ALVARIUM_REPO_URL', f'https://github.com/{GITHUB_REPO}.git')
+GITHUB_API = os.environ.get('ALVARIUM_GITHUB_API', 'https://api.github.com')
+RELEASE_TAG = re.compile(r'^[A-Za-z0-9._][A-Za-z0-9._+-]{0,99}$')
+# Releases are cloned here, one folder per tag. The installer's GitHub step
+# clones the one you pick (to show its wallpaper); the install reuses it.
+RELEASE_STAGING = Path(os.environ.get('ALVARIUM_RELEASE_STAGING', '/var/tmp/alvarium-releases'))
+
+
+def gh_config():
+    """The installer's GitHub sign-in (gh's config folder)."""
+    if os.environ.get('GH_CONFIG_DIR'):
+        return Path(os.environ['GH_CONFIG_DIR'])
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'gh'
+
+SERVICES = ['tailscaled', 'nftables']
+# The keyboards offered: id -> (name, XKB layout, XKB variant, XKB options,
+# console keymap). Layouts in another script add US first, with Alt+Shift
+# to switch, so the login name and password can still be typed.
+KEYBOARDS = {
+    'us': ('English (US)', 'us', '', '', 'us'),
+    'us-intl': ('English (US, international with dead keys)', 'us', 'intl', '', 'us-acentos'),
+    'gb': ('English (UK)', 'gb', '', '', 'uk'),
+    'us-dvorak': ('English (Dvorak)', 'us', 'dvorak', '', 'dvorak'),
+    'us-colemak': ('English (Colemak)', 'us', 'colemak', '', 'colemak'),
+    'de': ('German', 'de', '', '', 'de-latin1'),
+    'ch': ('German (Switzerland)', 'ch', '', '', 'de_CH-latin1'),
+    'fr': ('French', 'fr', '', '', 'fr-latin1'),
+    'be': ('Belgian', 'be', '', '', 'be-latin1'),
+    'es': ('Spanish', 'es', '', '', 'es'),
+    'latam': ('Spanish (Latin American)', 'latam', '', '', 'la-latin1'),
+    'pt': ('Portuguese', 'pt', '', '', 'pt-latin1'),
+    'br': ('Portuguese (Brazil)', 'br', '', '', 'br-abnt2'),
+    'it': ('Italian', 'it', '', '', 'it'),
+    'nl': ('Dutch', 'nl', '', '', 'nl'),
+    'se': ('Swedish', 'se', '', '', 'sv-latin1'),
+    'no': ('Norwegian', 'no', '', '', 'no-latin1'),
+    'dk': ('Danish', 'dk', '', '', 'dk-latin1'),
+    'fi': ('Finnish', 'fi', '', '', 'fi'),
+    'pl': ('Polish', 'pl', '', '', 'pl'),
+    'cz': ('Czech', 'cz', '', '', 'cz-qwertz'),
+    'hu': ('Hungarian', 'hu', '', '', 'hu'),
+    'tr': ('Turkish', 'tr', '', '', 'trq'),
+    'gr': ('Greek', 'us,gr', '', 'grp:alt_shift_toggle', 'gr'),
+    'ru': ('Russian', 'us,ru', '', 'grp:alt_shift_toggle', 'ru'),
+    'ua': ('Ukrainian', 'us,ua', '', 'grp:alt_shift_toggle', 'ua'),
+    'jp': ('Japanese', 'jp', '', '', 'jp106'),
+}
+# The languages offered: locale -> (name, the keyboard it suggests).
+LOCALES = {
+    'en_US.UTF-8': ('English (United States)', 'us'),
+    'en_GB.UTF-8': ('English (United Kingdom)', 'gb'),
+    'en_AU.UTF-8': ('English (Australia)', 'us'),
+    'en_CA.UTF-8': ('English (Canada)', 'us'),
+    'en_IE.UTF-8': ('English (Ireland)', 'gb'),
+    'en_NZ.UTF-8': ('English (New Zealand)', 'us'),
+    'de_DE.UTF-8': ('Deutsch (Deutschland)', 'de'),
+    'de_AT.UTF-8': ('Deutsch (Österreich)', 'de'),
+    'de_CH.UTF-8': ('Deutsch (Schweiz)', 'ch'),
+    'fr_FR.UTF-8': ('Français (France)', 'fr'),
+    'fr_BE.UTF-8': ('Français (Belgique)', 'be'),
+    'fr_CA.UTF-8': ('Français (Canada)', 'us'),
+    'es_ES.UTF-8': ('Español (España)', 'es'),
+    'es_MX.UTF-8': ('Español (México)', 'latam'),
+    'pt_PT.UTF-8': ('Português (Portugal)', 'pt'),
+    'pt_BR.UTF-8': ('Português (Brasil)', 'br'),
+    'it_IT.UTF-8': ('Italiano', 'it'),
+    'nl_NL.UTF-8': ('Nederlands', 'us'),
+    'sv_SE.UTF-8': ('Svenska', 'se'),
+    'nb_NO.UTF-8': ('Norsk bokmål', 'no'),
+    'da_DK.UTF-8': ('Dansk', 'dk'),
+    'fi_FI.UTF-8': ('Suomi', 'fi'),
+    'pl_PL.UTF-8': ('Polski', 'pl'),
+    'cs_CZ.UTF-8': ('Čeština', 'cz'),
+    'hu_HU.UTF-8': ('Magyar', 'hu'),
+    'tr_TR.UTF-8': ('Türkçe', 'tr'),
+    'el_GR.UTF-8': ('Ελληνικά', 'gr'),
+    'ru_RU.UTF-8': ('Русский', 'ru'),
+    'uk_UA.UTF-8': ('Українська', 'ua'),
+    'ja_JP.UTF-8': ('Japanese', 'jp'),
+}
+# The archinstall log lines that mark where it is; tasks move on as they appear.
+MILESTONES = [('Starting installation', 'base'), ('Adding bootloader', 'boot'), ('Creating user', 'user')]
+GPU_PACKAGES = {'nvidia': ['nvidia-open', 'nvidia-utils'], 'amd': ['vulkan-radeon'], 'intel': ['vulkan-intel']}
+
+
+def output(command):
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout
+
+
+# ---- What this computer has -------------------------------------------------
+
+def boot_medium():
+    """The disk the live system booted from, which is never offered."""
+    try:
+        source = output(['findmnt', '-no', 'SOURCE', '/run/archiso/bootmnt']).strip()
+        return output(['lsblk', '-no', 'PKNAME', source]).strip() or Path(source).name
+    except (OSError, subprocess.CalledProcessError):
+        return ''
+
+
+def disks():
+    data = json.loads(output(['lsblk', '-J', '-b', '-o', 'NAME,PATH,SIZE,MODEL,TRAN,RM,RO,TYPE,LOG-SEC,FSTYPE,LABEL,PARTLABEL']))
+    medium = boot_medium()
+    result = []
+    for device in data.get('blockdevices', []):
+        if device.get('type') != 'disk' or device.get('ro') or device['name'].startswith(('zram', 'loop', 'sr', 'fd')):
+            continue
+        if device['name'] == medium:
+            continue
+        parts = []
+        for child in device.get('children') or []:
+            parts.append({'name': child.get('name'), 'size': child.get('size') or 0, 'fstype': child.get('fstype') or '',
+                          'label': child.get('label') or child.get('partlabel') or ''})
+        result.append({'path': device['path'], 'size': device.get('size') or 0,
+                       'model': (device.get('model') or '').strip(), 'transport': device.get('tran') or '',
+                       'removable': bool(device.get('rm')), 'sectorSize': device.get('log-sec') or 512,
+                       'bigEnough': (device.get('size') or 0) >= MIN_DISK, 'partitions': parts})
+    return result
+
+
+def gpus():
+    try:
+        lines = output(['lspci', '-n']).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    vendors = {'10de': 'nvidia', '1002': 'amd', '8086': 'intel'}
+    found = []
+    for line in lines:
+        fields = line.split()
+        # "01:00.0 0300: 10de:2684 (rev a1)": display controllers are class 03xx.
+        if len(fields) >= 3 and fields[1].startswith('03'):
+            vendor = vendors.get(fields[2].split(':')[0])
+            if vendor and vendor not in found:
+                found.append(vendor)
+    return found
+
+
+def timezones():
+    try:
+        return output(['timedatectl', 'list-timezones']).split()
+    except (OSError, subprocess.CalledProcessError):
+        return ['UTC']
+
+
+def check():
+    return {
+        'mode': 'system',
+        'root': str(ROOT),
+        'uefi': Path('/sys/firmware/efi').is_dir(),
+        'disks': disks(),
+        'minimumDisk': MIN_DISK,
+        'separateHomeMinimum': SEPARATE_HOME_MIN,
+        'locales': [{'id': key, 'name': name, 'keyboard': keyboard} for key, (name, keyboard) in LOCALES.items()],
+        'keyboards': [{'id': key, 'name': name, 'layout': layout, 'variant': variant, 'options': options}
+                      for key, (name, layout, variant, options, _) in KEYBOARDS.items()],
+        'locale': 'en_US.UTF-8',
+        'keyboard': 'us',
+        'gpus': gpus(),
+        'timezones': timezones(),
+        'timezone': 'UTC',
+        'hostname': 'alvarium',
+        'tailscale': shutil.which('tailscale') is not None,
+        'packages': [{'name': name, 'group': group, 'purpose': purpose, 'installed': False}
+                     for name, group, purpose in PACKAGES],
+        'venvs': [{'id': key, 'path': f'~/.config/alvarium/{directory}', 'purpose': purpose, 'ready': False}
+                  for key, (directory, _, purpose) in VENVS.items()],
+        # The same shape as scripts/alvarium-install check, for the shared pages.
+        'user': {'user': '', 'fullName': '', 'shellName': '', 'shellImage': '', 'face': ''},
+        'accounts': [],
+        'displayManager': '',
+        'installed': {'system': False, 'sddm': False, 'greeter': False, 'loginSync': False},
+        'hypr': {'path': '~/.config/hypr/hyprland.lua', 'state': 'missing'},
+    }
+
+
+# ---- The plan -------------------------------------------------------------
+
+def validate(plan, known_disks):
+    if not isinstance(plan, dict):
+        raise ValueError('The plan must be an object')
+    disk = next((item for item in known_disks if item['path'] == plan.get('disk')), None)
+    if not disk:
+        raise ValueError('Choose a disk that is on this computer')
+    if not disk['bigEnough']:
+        raise ValueError(f'{disk["path"]} is too small for Alvarium')
+    if plan.get('separateHome') and disk['size'] < SEPARATE_HOME_MIN:
+        raise ValueError(f'{disk["path"]} is too small for a separate /home')
+    if not plan.get('eraseConfirmed'):
+        raise ValueError('Erasing the disk was not confirmed')
+    user = plan.get('user') or {}
+    if not (isinstance(user.get('login'), str) and USER_NAME.match(user['login'])) or user['login'] in ('root', 'greeter'):
+        raise ValueError('The login name must be lower case letters, digits, - or _')
+    if not isinstance(user.get('password'), str) or not user['password']:
+        raise ValueError('Choose a password')
+    if not isinstance(plan.get('rootPassword'), str) or not plan['rootPassword']:
+        raise ValueError('Choose a root password')
+    if plan['rootPassword'] == user['password']:
+        raise ValueError('The root password must differ from yours')
+    if user.get('fullName') and not valid_display_name(user['fullName']):
+        raise ValueError('Names cannot contain : , = or \\')
+    if not HOSTNAME.match(plan.get('hostname', '')):
+        raise ValueError('The computer name must be lower case letters, digits and -')
+    if plan.get('timezone') not in set(timezones()):
+        raise ValueError('Unknown time zone')
+    if plan.setdefault('locale', 'en_US.UTF-8') not in LOCALES:
+        raise ValueError('Unknown language')
+    if plan.setdefault('keyboard', 'us') not in KEYBOARDS:
+        raise ValueError('Unknown keyboard layout')
+    if plan.get('login') not in ('sddm', 'greeter'):
+        raise ValueError('Choose a login screen')
+    if not set(plan.get('optional', [])) <= PACKAGE_NAMES:
+        raise ValueError('Unknown package in the plan')
+    if not set(plan.get('venvs', [])) <= set(VENVS):
+        raise ValueError('Unknown Python environment in the plan')
+    github = plan.get('github') or {}
+    if not isinstance(github, dict):
+        raise ValueError('Unknown GitHub choice')
+    if github.get('release') and not (isinstance(github['release'], str) and RELEASE_TAG.match(github['release'])
+                                      and '..' not in github['release']):
+        raise ValueError('Unknown Alvarium release')
+    if github.get('signedIn') and not (gh_config() / 'hosts.yml').is_file():
+        raise ValueError('GitHub is not signed in on this installer')
+    if plan.get('tailscale') and not (TAILSCALE_STATE / 'tailscaled.state').is_file():
+        raise ValueError('Tailscale is not signed in on this installer')
+    if plan.get('photo') and not Path(plan['photo']).is_file():
+        raise ValueError('The photo was not prepared')
+    return plan, disk
+
+
+def system_packages(plan, gpu_list):
+    names = [name for name, group, _ in PACKAGES if group in ('core', 'recommended')]
+    names += plan.get('optional', [])
+    names += LOGIN_PACKAGES[plan['login']]
+    names += SYSTEM_PACKAGES
+    if (plan.get('muse') or {}).get('enabled'):
+        names.append('portaudio')  # the Muse SDK's voice calls
+    for gpu in gpu_list:
+        names += GPU_PACKAGES.get(gpu, [])
+    return list(dict.fromkeys(names))
+
+
+def root_size(total_mib):
+    """How big / is next to a separate /home, in MiB."""
+    return max(ROOT_WITH_HOME_MIN, min(ROOT_WITH_HOME_MAX, total_mib * 3 // 10))
+
+
+def disk_layout(disk, uefi, separate_home=False):
+    """A 1 GiB /boot, then an ext4 / on the rest, or an ext4 / and /home."""
+    sector = {'unit': 'B', 'value': disk['sectorSize']}
+
+    def size(mib):
+        return {'value': mib, 'unit': 'MiB', 'sector_size': sector}
+
+    total = disk['size'] // MIB
+    # The last MiB is left for the backup GPT header.
+    rest = total - 1 - 1025
+    root_mib = root_size(total) if separate_home else rest
+    partitions = [
+        {'obj_id': 'alvarium-boot', 'status': 'create', 'type': 'primary', 'start': size(1), 'size': size(1024),
+         'fs_type': 'fat32', 'mountpoint': '/boot', 'mount_options': [],
+         'flags': ['boot', 'esp'] if uefi else ['boot'], 'dev_path': None, 'btrfs': []},
+        {'obj_id': 'alvarium-root', 'status': 'create', 'type': 'primary', 'start': size(1025), 'size': size(root_mib),
+         'fs_type': 'ext4', 'mountpoint': '/', 'mount_options': [], 'flags': [], 'dev_path': None, 'btrfs': []},
+    ]
+    if separate_home:
+        partitions.append(
+            {'obj_id': 'alvarium-home', 'status': 'create', 'type': 'primary', 'start': size(1025 + root_mib),
+             'size': size(rest - root_mib), 'fs_type': 'ext4', 'mountpoint': '/home', 'mount_options': [],
+             'flags': [], 'dev_path': None, 'btrfs': []})
+    return {'config_type': 'default_layout',
+            'device_modifications': [{'device': disk['path'], 'wipe': True, 'partitions': partitions}]}
+
+
+def archinstall_config(plan, disk, uefi, gpu_list):
+    user = plan['user']
+    return {
+        'archinstall-language': 'English',
+        'script': 'guided',
+        'disk_config': disk_layout(disk, uefi, bool(plan.get('separateHome'))),
+        # removable: the boot loader also goes to the firmware's fallback path,
+        # so the disk boots even where the firmware drops its boot entries.
+        'bootloader_config': {'bootloader': 'Systemd-boot' if uefi else 'Grub', 'uki': False, 'removable': uefi},
+        'hostname': plan['hostname'],
+        'kernels': ['linux'],
+        'locale_config': {'kb_layout': KEYBOARDS[plan['keyboard']][4], 'sys_enc': 'UTF-8', 'sys_lang': plan['locale']},
+        'network_config': {'type': 'nm'},
+        'app_config': {'audio_config': {'audio': 'pipewire'}, 'bluetooth_config': {'enabled': True}},
+        'ntp': True,
+        'swap': {'enabled': True, 'algorithm': 'zstd'},
+        'timezone': plan['timezone'],
+        'packages': system_packages(plan, gpu_list),
+        'services': SERVICES,
+        'users': [{'username': user['login'], '!password': user['password'], 'sudo': True, 'groups': []}],
+        '!root-password': plan['rootPassword'],
+    }
+
+
+def alvarium_plan(plan, photo, muse_token_file=''):
+    """What scripts/alvarium-install does on the new system, as you."""
+    full_name = (plan['user'].get('fullName') or '').strip()
+    return {
+        'packages': [],
+        'venvs': plan.get('venvs', []),
+        'hypr': 'write',
+        'keyboard': xkb(plan['keyboard']),
+        'launchers': bool(plan.get('launchers', True)),
+        'cursors': bool(plan.get('cursors', True)),
+        'profile': {'name': full_name, 'image': photo, 'system': bool(full_name or photo)},
+        'system': {'enabled': False, 'children': []},
+        'login': plan['login'],
+        'loginSync': plan['login'] == 'sddm' and bool(plan.get('loginSync', True)),
+        'assistant': {'enabled': bool(plan.get('assistant')), 'build': 'cuda' if 'nvidia' in gpus() else 'nocuda'},
+        'muse': {'enabled': bool((plan.get('muse') or {}).get('enabled')), 'tokenFile': muse_token_file},
+    }
+
+
+# ---- Running --------------------------------------------------------------
+
+class Job:
+    def __init__(self, task, dry_run):
+        self.task, self.dry_run = task, dry_run
+
+    def log(self, text):
+        log(self.task, text)
+
+    def run(self, command, on_line=None, quiet=False):
+        if not quiet:
+            self.log('# ' + ' '.join(str(part) for part in command))
+        if self.dry_run:
+            return
+        process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True, errors='replace')
+        for line in process.stdout:
+            line = line.rstrip('\n')
+            if on_line is None or not on_line(line):
+                self.log(line)
+        if process.wait():
+            raise RuntimeError(f'{Path(str(command[0])).name} exited with {process.returncode}')
+
+
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+MIRRORLIST = Path('/etc/pacman.d/mirrorlist')
+# pacman's words for a download that failed; archinstall gets one more go
+# with fresh mirrors when it stops on one of these.
+DOWNLOAD_FAILURES = ('failed retrieving file', 'failed to retrieve some files', 'Operation too slow',
+                     'Could not resolve host', 'Connection timed out', 'Failed to connect')
+
+
+def refresh_mirrors(job, dry_run):
+    """Puts the fastest working mirrors in the live system's mirrorlist, which
+    pacstrap uses. The ISO's own refresh runs at boot, before Wi-Fi is up, so
+    on a laptop it never gets to. Keeps the old list if reflector fails."""
+    job.log('Testing package mirrors to pick the fastest (about a minute)…')
+    if dry_run or not shutil.which('reflector'):
+        return
+    with tempfile.TemporaryDirectory(prefix='alvarium-mirrors-') as directory:
+        fresh = Path(directory) / 'mirrorlist'
+        try:
+            subprocess.run(['reflector', '--protocol', 'https', '--latest', '30', '--sort', 'rate', '--number', '10',
+                            '--download-timeout', '5', '--save', fresh],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=True)
+        except (subprocess.SubprocessError, OSError) as error:
+            job.log(f'Could not test mirrors ({error.__class__.__name__}); keeping the current list')
+            return
+        servers = [line for line in fresh.read_text().splitlines() if line.startswith('Server')]
+        if len(servers) < 3:
+            job.log('reflector found too few mirrors; keeping the current list')
+            return
+        shutil.copyfile(fresh, MIRRORLIST)
+        job.log(f'Using {len(servers)} mirrors, fastest first: ' + servers[0].split('=', 1)[1].strip())
+
+
+def release_target(job, dry_run):
+    """Unmounts what an earlier, failed attempt left at /mnt."""
+    if not dry_run and os.path.ismount(TARGET):
+        job.run(['umount', '-R', TARGET])
+
+
+def install_arch(state, plan, disk, uefi, gpu_list, dry_run):
+    config = archinstall_config(plan, disk, uefi, gpu_list)
+    job = Job('disk', dry_run)
+    if dry_run:
+        shown = json.loads(json.dumps(config))
+        shown['users'][0]['!password'] = '********'
+        shown['!root-password'] = '********'
+        job.log(json.dumps(shown, indent=2))
+    directory = Path(tempfile.mkdtemp(prefix='alvarium-archinstall-', dir='/run' if os.access('/run', os.W_OK) else None))
+    try:
+        path = directory / 'config.json'
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump(config, stream)
+        current = ['disk']
+        seen = {'failed download': False}
+
+        def follow(line):
+            text = ANSI.sub('', line)
+            if any(words in text for words in DOWNLOAD_FAILURES):
+                seen['failed download'] = True
+            for marker, task in MILESTONES:
+                if marker in text and task not in state['done'] and task != current[0]:
+                    finish_task(state, current[0])
+                    current[0] = task
+                    start_task(state, task)
+            log(current[0], text)
+            return True
+
+        release_target(job, dry_run)
+        refresh_mirrors(job, dry_run)
+        command = ['archinstall', '--config', path, '--silent', '--skip-version-check', '--skip-wifi-check']
+        try:
+            job.run(command, on_line=follow)
+        except RuntimeError:
+            if not seen['failed download']:
+                raise
+            # A mirror stalled. Start again from the disk with other mirrors.
+            log(current[0], 'Some downloads failed. Picking other mirrors and trying once more…')
+            seen['failed download'] = False
+            release_target(Job(current[0], dry_run), dry_run)
+            refresh_mirrors(Job(current[0], dry_run), dry_run)
+            job.run(command, on_line=follow)
+        for task in ('disk', 'base', 'boot', 'user'):
+            if task not in state['done']:
+                if task != current[0]:
+                    start_task(state, task)
+                finish_task(state, task)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    if not dry_run and not (TARGET / 'etc/os-release').is_file():
+        raise RuntimeError(f'archinstall finished, but there is no system at {TARGET}')
+
+
+def chroot(user, *command):
+    return ['arch-chroot', TARGET, 'runuser', '-u', user, '--', 'env', '-i', f'HOME=/home/{user}', f'USER={user}',
+            f'LOGNAME={user}', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/bin', 'LANG=C.UTF-8',
+            'ALVARIUM_INSTALL_ELEVATE=sudo', 'ALVARIUM_INSTALL_OFFLINE=1', *command]
+
+
+def xkb(keyboard):
+    _, layout, variant, options, _ = KEYBOARDS[keyboard]
+    return {'layout': layout, 'variant': variant, 'options': options}
+
+
+def x11_keyboard(keyboard):
+    """/etc/X11/xorg.conf.d/00-keyboard.conf, as localectl set-x11-keymap writes it, for SDDM."""
+    lines = ['Section "InputClass"', '    Identifier "system-keyboard"', '    MatchIsKeyboard "on"']
+    for option, value in zip(('XkbLayout', 'XkbVariant', 'XkbOptions'), xkb(keyboard).values()):
+        if value:
+            lines.append(f'    Option "{option}" "{value}"')
+    return '\n'.join(lines + ['EndSection']) + '\n'
+
+
+def cloned_tag(folder):
+    """The tag a clone has checked out, or None."""
+    try:
+        return subprocess.run(['git', '-C', folder, 'describe', '--tags', '--exact-match'], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def fetch_release(job, tag, dry_run):
+    """Clones Alvarium at release `tag` (no sign-in needed); returns the folder."""
+    folder = RELEASE_STAGING / tag
+    if cloned_tag(folder) == tag:
+        job.log(f'Use Alvarium {tag}, downloaded on the GitHub step ({folder})')
+        return folder
+    job.log(f'Download Alvarium {tag} from {GITHUB_URL}')
+    os.environ['GIT_TERMINAL_PROMPT'] = '0'
+    if not dry_run and folder.exists():
+        shutil.rmtree(folder)
+    if not dry_run:
+        folder.parent.mkdir(parents=True, exist_ok=True)
+    # The repository is public: no credentials are asked for or stored.
+    job.run(['git', '-c', 'credential.helper=', 'clone', '--quiet', '--branch', tag, '--', GITHUB_URL, folder])
+    return folder
+
+
+def release_palette(image):
+    """Material colors made from a release's wallpaper, as build-iso makes the ISO's, or None."""
+    python = ROOT / '.venv-colors/bin/python'
+    if not (image.is_file() and python.exists()):
+        return None
+    try:
+        text = subprocess.run([python, ROOT / 'scripts/dynamic-colors.py', '--artwork', image], capture_output=True,
+                              text=True, check=True, timeout=120).stdout
+        palette = json.loads(text)
+        return palette if palette.get('schemes', {}).get('light') else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def list_releases(fetch=None):
+    """Published releases, newest first, as the GitHub step shows them:
+    [{tagName, name, publishedAt, isLatest, isPrerelease}]. Anonymous: the
+    public API needs no sign-in (60 requests an hour per address)."""
+    if fetch is None:
+        import urllib.error
+        import urllib.request
+
+        def fetch(url):
+            request = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
+                                                           'User-Agent': 'alvarium-installer'})
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    return []  # No such public repository yet: no releases.
+                raise
+    url = f'{GITHUB_API.rstrip("/")}/repos/{GITHUB_REPO}/releases'
+    data = fetch(url if url.startswith('file:') else url + '?per_page=30')
+    if not isinstance(data, list):
+        raise ValueError('GitHub sent something other than a list of releases')
+    releases = [{'tagName': item['tag_name'], 'name': item.get('name') or '', 'publishedAt': item.get('published_at') or '',
+                 'isPrerelease': bool(item.get('prerelease')), 'isLatest': False}
+                for item in data if isinstance(item, dict) and not item.get('draft')
+                and isinstance(item.get('tag_name'), str) and RELEASE_TAG.match(item['tag_name']) and '..' not in item['tag_name']]
+    releases.sort(key=lambda item: item['publishedAt'], reverse=True)
+    newest = next((item for item in releases if not item['isPrerelease']), None)
+    if newest:
+        newest['isLatest'] = True
+    return releases
+
+
+def list_releases_command():
+    try:
+        print(json.dumps(list_releases()))
+    except (OSError, ValueError, KeyError) as error:
+        fail(f'Could not list Alvarium releases: {error}')
+
+
+def fetch_release_command(tag):
+    """For the GitHub step: clone a release now, and say where its wallpaper and colors are."""
+    if not RELEASE_TAG.match(tag) or '..' in tag:
+        fail('Unknown Alvarium release')
+    try:
+        folder = fetch_release(Job('release', False), tag, False)
+    except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
+        fail(f'Could not download Alvarium {tag}: {error}')
+    wallpaper = folder / 'assets/wallpapers/default.jpg'
+    emit('release', tag=tag, folder=str(folder), wallpaper=str(wallpaper) if wallpaper.is_file() else '',
+         palette=release_palette(wallpaper))
+
+
+def keep_github_sign_in(job, user, dry_run):
+    """Gives the new account the installer's GitHub sign-in, with git using it for github.com."""
+    home = TARGET / 'home' / user
+    job.log(f'Keep your GitHub sign-in in /home/{user}/.config/gh, for updating Alvarium later')
+    if dry_run:
+        return
+    destination = home / '.config/gh'
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(gh_config(), destination)
+    for path in [destination, *destination.rglob('*')]:
+        os.chmod(path, 0o700 if path.is_dir() else 0o600)
+    gitconfig = home / '.gitconfig'
+    text = gitconfig.read_text() if gitconfig.exists() else ''
+    if 'gh auth git-credential' not in text:
+        gitconfig.write_text(text + '[credential "https://github.com"]\n\thelper =\n\thelper = !/usr/bin/gh auth git-credential\n')
+
+
+def copy_alvarium(plan, dry_run):
+    job = Job('copy', dry_run)
+    user = plan['user']['login']
+    github = plan.get('github') or {}
+    source = fetch_release(job, github['release'], dry_run) if github.get('release') else ROOT
+    destination = TARGET / 'home' / user / '.config/alvarium'
+    job.log(f'Copy {source} to {destination}')
+    if not dry_run:
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, destination, symlinks=True)
+    if github.get('signedIn'):
+        keep_github_sign_in(job, user, dry_run)
+    if not dry_run:
+        # Made here so it's yours: the photo and the Muse token go in it.
+        (TARGET / 'home' / user / '.cache').mkdir(parents=True, exist_ok=True)
+    photo = ''
+    if plan.get('photo'):
+        photo = f'/home/{user}/.cache/alvarium-installer-photo.png'
+        job.log(f'Copy your photo to {photo}')
+        if not dry_run:
+            (TARGET / photo.lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(plan['photo'], TARGET / photo.lstrip('/'))
+    owned = [f'/home/{user}/.config', f'/home/{user}/.cache']
+    if github.get('signedIn'):
+        owned.append(f'/home/{user}/.gitconfig')
+    job.run(['arch-chroot', TARGET, 'chown', '-R', f'{user}:{user}', *owned])
+    job.log(f'Set the login screen\'s keyboard to {KEYBOARDS[plan["keyboard"]][0]}')
+    if not dry_run:
+        target = TARGET / 'etc/X11/xorg.conf.d/00-keyboard.conf'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(x11_keyboard(plan['keyboard']))
+    return photo
+
+
+def network_safety(plan, dry_run):
+    """The firewall, and the Tailscale node you signed in from the installer."""
+    job = Job('network', dry_run)
+    job.log('Write /etc/nftables.conf from system/nftables.conf')
+    if not dry_run:
+        target = TARGET / 'etc/nftables.conf'
+        target.write_bytes((ROOT / 'system/nftables.conf').read_bytes())
+        os.chmod(target, 0o644)
+    if not plan.get('tailscale'):
+        job.log('Tailscale is installed and running; sign in later with: sudo tailscale up --ssh')
+        return
+    # The node signed in here becomes the new system: same identity, named
+    # after the computer name, with Tailscale SSH on.
+    job.run(['tailscale', 'set', f'--hostname={plan["hostname"]}', '--ssh'])
+    job.run(['systemctl', 'stop', 'tailscaled.service'])
+    job.log(f'Copy {TAILSCALE_STATE} to the new system')
+    if not dry_run:
+        destination = TARGET / TAILSCALE_STATE.relative_to('/')
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.copytree(TAILSCALE_STATE, destination, symlinks=True)
+        os.chmod(destination, 0o700)
+
+
+# systemd-boot's variables (the Boot Loader Interface).
+LOADER_GUID = '4a67b082-0a4c-41cf-b6c7-440b29bb8c4f'
+EFIVARS = Path('/sys/firmware/efi/efivars')
+
+
+def boot_once(job, entry, dry_run):
+    """Points the next boot only at `entry`, as `bootctl set-oneshot` does.
+
+    Written straight to LoaderEntryOneShot: bootctl refuses when the live
+    system itself didn't start through systemd-boot.
+    """
+    variable = EFIVARS / f'LoaderEntryOneShot-{LOADER_GUID}'
+    job.log(f'Boot {entry} once, on the next start ({variable.name})')
+    if dry_run:
+        return
+    if variable.exists():
+        subprocess.run(['chattr', '-i', variable], check=False)
+    # Non-volatile, boot service and runtime access; a NUL-terminated UTF-16 name.
+    data = (7).to_bytes(4, 'little') + (entry + '\0').encode('utf-16-le')
+    with open(variable, 'wb', buffering=0) as stream:
+        stream.write(data)
+
+
+def install_splash(plan, dry_run):
+    """The Alvarium boot splash, in the colours of the installed release's wallpaper.
+
+    It goes on its own boot entry, booted once; the first login after a splash
+    boot makes it the default, so a splash boot that hangs never becomes it.
+    Not being able to set it up leaves the system booting as it is.
+    """
+    job = Job('splash', dry_run)
+    user = plan['user']['login']
+    checkout = f'/home/{user}/.config/alvarium'
+    command = ['arch-chroot', TARGET, f'{checkout}/scripts/install-plymouth-theme', '--new-system']
+    palette = release_palette(TARGET / checkout.lstrip('/') / 'assets/wallpapers/default.jpg') if not dry_run else None
+    if palette:
+        path = TARGET / 'var/tmp/alvarium-splash-palette.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(palette))
+        command += ['--palette', '/var/tmp/alvarium-splash-palette.json']
+    job.log('Colour the splash from ' + ('the default wallpaper' if palette or dry_run else 'the cached palette'))
+    try:
+        job.run(command)
+        if not dry_run and not (TARGET / 'boot/loader/entries/alvarium-splash.conf').is_file():
+            raise RuntimeError('no splash boot entry was written')
+        # The first boot only: if it hangs, power-cycling boots the normal entry.
+        boot_once(job, 'alvarium-splash.conf', dry_run)
+        job.log('The first boot uses the splash entry; your first login there makes it the default.')
+    except (OSError, RuntimeError) as error:
+        job.log(f'The boot splash could not be set up ({error}). The system boots without it; '
+                f'try {checkout}/scripts/install-plymouth-theme later.')
+
+
+def grant_sudo(user, dry_run):
+    rule = f'# For the Alvarium installer only; removed when it finishes.\n{user} ALL=(ALL) NOPASSWD: ALL\n'
+    log('alvarium', f'Add {SUDOERS} for the install')
+    if dry_run:
+        return
+    path = TARGET / SUDOERS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o440)
+    with os.fdopen(descriptor, 'w') as stream:
+        stream.write(rule)
+
+
+def revoke_sudo(dry_run):
+    if not dry_run:
+        (TARGET / SUDOERS).unlink(missing_ok=True)
+
+
+def run_alvarium(state, plan, photo, outer_before, outer_after, dry_run):
+    """scripts/alvarium-install on the new system, its tasks shown among ours."""
+    user = plan['user']['login']
+    token_file = ''
+    token = ((plan.get('muse') or {}).get('token') or '').strip()
+    if (plan.get('muse') or {}).get('enabled') and token and not dry_run:
+        # Handed over in a file only you can read; alvarium-install deletes it.
+        token_file = f'/home/{user}/.cache/alvarium-muse-token'
+        path = TARGET / token_file.lstrip('/')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(token + '\n')
+        subprocess.run(['arch-chroot', TARGET, 'chown', f'{user}:{user}', token_file], check=True)
+    inner = json.dumps(alvarium_plan(plan, photo, token_file))
+    command = chroot(user, f'/home/{user}/.config/alvarium/scripts/alvarium-install', 'run', '--plan', inner)
+    if dry_run:
+        command = [ROOT / 'scripts/alvarium-install', 'run', '--plan', inner, '--dry-run']
+    process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, text=True, errors='replace')
+    finished = None
+    for line in process.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            log('alvarium', line.rstrip('\n'))
+            continue
+        kind = event.get('type')
+        if kind == 'plan':
+            state['tasks'] = outer_before + event['tasks'] + outer_after
+            emit('plan', tasks=state['tasks'], dryRun=dry_run, prefix='')
+        elif kind == 'finished':
+            finished = event
+        else:
+            if kind == 'task' and event.get('state') == 'done':
+                state['done'].add(event['id'])
+            print(json.dumps(event), flush=True)
+    code = process.wait()
+    if code or not (finished and finished.get('ok')):
+        raise RuntimeError((finished or {}).get('message') or f'alvarium-install exited with {code}')
+
+
+def start_task(state, task):
+    emit('task', id=task, state='running')
+
+
+def finish_task(state, task):
+    state['done'].add(task)
+    emit('task', id=task, state='done')
+
+
+def unmount(dry_run):
+    job = Job('finish', dry_run)
+    job.run(['sync'])
+    if dry_run or os.path.ismount(TARGET):
+        job.run(['umount', '-R', TARGET])
+
+
+def run(args):
+    plan_text = sys.stdin.read() if args.plan == '-' else args.plan
+    known = disks() if not args.dry_run or not args.fake_disk else [json.loads(args.fake_disk)]
+    plan, disk = validate(json.loads(plan_text), known)
+    uefi = Path('/sys/firmware/efi').is_dir()
+    gpu_list = gpus()
+    skip = set(filter(None, (args.skip or '').split(',')))
+    dry_run = args.dry_run
+    size = f'{disk["size"] / 1e9:.0f} GB'
+    before = [
+        {'id': 'disk', 'title': f'Erase {disk["path"]} ({size}) and partition it' + (', with a separate /home' if plan.get('separateHome') else ''), 'root': True},
+        {'id': 'base', 'title': 'Install Arch Linux and the Alvarium packages', 'root': True},
+        {'id': 'boot', 'title': 'Set up ' + ('systemd-boot' if uefi else 'GRUB'), 'root': True},
+        {'id': 'user', 'title': f'Create your account, {plan["user"]["login"]}', 'root': True},
+        {'id': 'copy', 'title': (f'Download Alvarium {(plan.get("github") or {})["release"]} and copy it to the new system'
+                                 if (plan.get('github') or {}).get('release') else 'Copy Alvarium to the new system'), 'root': True},
+        {'id': 'network', 'title': 'Set up the firewall' + (' and move your Tailscale sign-in' if plan.get('tailscale') else ''), 'root': True},
+    ]
+    after = ([{'id': 'splash', 'title': 'Set up the Alvarium boot splash', 'root': True}] if uefi else []) + [
+        {'id': 'finish', 'title': 'Finish and unmount the new system', 'root': True}]
+    state = {'tasks': before + after, 'done': set(skip)}
+    emit('plan', tasks=state['tasks'], dryRun=dry_run, prefix='')
+    if os.geteuid() != 0 and not dry_run:
+        fail('The system installer runs as root on the Alvarium install ISO.')
+    current = 'disk'
+    try:
+        if not {'disk', 'base', 'boot', 'user'} <= skip:
+            start_task(state, 'disk')
+            install_arch(state, plan, disk, uefi, gpu_list, dry_run)
+        current = 'copy'
+        photo = f'/home/{plan["user"]["login"]}/.cache/alvarium-installer-photo.png' if plan.get('photo') else ''
+        if 'copy' not in skip:
+            start_task(state, 'copy')
+            photo = copy_alvarium(plan, dry_run)
+            finish_task(state, 'copy')
+        current = 'network'
+        if 'network' not in skip:
+            start_task(state, 'network')
+            network_safety(plan, dry_run)
+            finish_task(state, 'network')
+        current = 'alvarium'
+        grant_sudo(plan['user']['login'], dry_run)
+        try:
+            run_alvarium(state, plan, photo, before, after, dry_run)
+        finally:
+            revoke_sudo(dry_run)
+        if uefi and 'splash' not in skip:
+            current = 'splash'
+            start_task(state, 'splash')
+            install_splash(plan, dry_run)
+            finish_task(state, 'splash')
+        current = 'finish'
+        start_task(state, 'finish')
+        unmount(dry_run)
+        finish_task(state, 'finish')
+    except Exception as error:  # noqa: BLE001 - reported to the window
+        log(current, str(error))
+        running = next((task['id'] for task in state['tasks'] if task['id'] not in state['done']), current)
+        emit('task', id=running, state='failed')
+        fail(str(error))
+    emit('finished', ok=True, message='Dry run complete. Nothing was changed.' if dry_run
+         else 'Alvarium is installed. Take out the install medium and restart.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=['check', 'run', 'fetch-release', 'list-releases'])
+    parser.add_argument('--tag', help='fetch-release: the release to clone')
+    parser.add_argument('--plan')
+    parser.add_argument('--skip')
+    parser.add_argument('--dry-run', action='store_true')
+    # Tests only: with --dry-run, pretend this disk (JSON) is the only one.
+    parser.add_argument('--fake-disk', help=argparse.SUPPRESS)
+    parser.add_argument('--prefix', help=argparse.SUPPRESS)  # accepted and ignored, like alvarium-install
+    args = parser.parse_args()
+    if args.command == 'check':
+        print(json.dumps(check()))
+        return
+    if args.command == 'list-releases':
+        list_releases_command()
+        return
+    if args.command == 'fetch-release':
+        fetch_release_command(args.tag or '')
+        return
+    if not args.plan:
+        parser.error('run needs --plan')
+    try:
+        run(args)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        fail(str(error))
+
+
+if __name__ == '__main__':
+    main()

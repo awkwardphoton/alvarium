@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Choose a random wallpaper from ~/Pictures/Wallpapers and apply it with awww."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def wallpaper_transition():
+    # Use the same canonical source as Motion.qml, without parsing QML bindings.
+    try:
+        motion = json.loads((ROOT / "design-system/tokens.json").read_text())["motion"]
+        duration = motion["durations"]["durationExtraLong4"]
+        curve = motion["easings"]["easingStandard"]
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            raise ValueError("durationExtraLong4 must be positive")
+        if not isinstance(curve, list) or len(curve) < 4 or not all(isinstance(v, (int, float)) for v in curve[:4]):
+            raise ValueError("easingStandard must contain a cubic Bezier curve")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"Could not read wallpaper transition tokens: {error}") from error
+    return ["--transition-type", "grow", "--transition-pos", "top-right", "--transition-step", "1", "--transition-duration", str(duration / 1000),
+            "--transition-fps", "60", "--transition-bezier", ",".join(str(v) for v in curve[:4])]
+
+
+def color_call(method, *arguments):
+    return subprocess.run(["quickshell", "ipc", "-p", str(ROOT / "shell.qml"),
+                           "call", "colors", method, *arguments],
+                          capture_output=True, text=True, timeout=3)
+
+
+def prepare_colors(path):
+    # Login can change the wallpaper before Quickshell has started.
+    if not shutil.which("quickshell"):
+        return False
+    result = color_call("prepareWallpaper", str(path))
+    if result.returncode != 0:
+        return False
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        result = color_call("wallpaperStatus")
+        status = result.stdout.strip()
+        if status in {"ready", "manual"}:
+            return True
+        if status == "error" or result.returncode != 0:
+            raise RuntimeError("Could not prepare wallpaper colors; wallpaper was not changed")
+        time.sleep(0.05)
+    raise RuntimeError("Timed out preparing wallpaper colors; wallpaper was not changed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path, default=Path.home() / "Pictures/Wallpapers")
+    parser.add_argument("--file", type=Path, help="Apply a chosen wallpaper instead of choosing randomly")
+    parser.add_argument("--dry-run", action="store_true", help="Print the chosen path without changing wallpaper")
+    args = parser.parse_args()
+    directory = args.directory.expanduser()
+    extensions = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+    if args.file:
+        selected = args.file.expanduser()
+        if not selected.is_file() or selected.suffix.lower() not in extensions:
+            print("Choose an existing wallpaper image.", file=sys.stderr)
+            return 1
+        images = [selected.resolve()]
+    else:
+        images = sorted(path.resolve() for path in directory.rglob("*")
+                        if path.is_file() and path.suffix.lower() in extensions)
+    if not images:
+        print(f"No wallpaper images found in {directory}. Add images to this folder first.", file=sys.stderr)
+        return 1
+    if not args.dry_run and not shutil.which("awww"):
+        print("awww is not installed.", file=sys.stderr)
+        return 1
+    if not args.dry_run:
+        # Serialize key presses and login startup, including daemon creation.
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/alvarium-{os.getuid()}"))
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = (runtime / "alvarium-random-wallpaper.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+    current = set()
+    if shutil.which("awww"):
+        # Login launches the daemon asynchronously; wait briefly for its socket.
+        for attempt in range(30 if not args.dry_run else 1):
+            try:
+                result = subprocess.run(["awww", "query"], capture_output=True, text=True, timeout=1)
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        if "image: " in line:
+                            current.add(Path(line.split("image: ", 1)[1].strip()).resolve())
+                    break
+                if attempt == 0 and not args.dry_run:
+                    if not shutil.which("awww-daemon"):
+                        print("awww-daemon is not installed.", file=sys.stderr)
+                        return 1
+                    with (runtime / "alvarium-awww.log").open("a") as log:
+                        subprocess.Popen(["awww-daemon"], start_new_session=True,
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            except subprocess.TimeoutExpired:
+                pass
+            if args.dry_run:
+                break
+            time.sleep(0.1)
+        else:
+            print("awww-daemon is not ready. Start it and try again.", file=sys.stderr)
+            return 1
+    candidates = [image for image in images if image not in current] or images
+    chosen = random.choice(candidates)
+    if args.dry_run:
+        print(chosen)
+        return 0
+    try:
+        prepare_colors(chosen)
+        result = subprocess.run(["awww", "img", str(chosen), "--resize", "crop"] + wallpaper_transition())
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    finally:
+        if shutil.which("quickshell"):
+            try:
+                color_call("finishWallpaper")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if result.returncode == 0:
+        print(chosen)
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

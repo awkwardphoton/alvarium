@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Read NetworkManager's primary connection without changing network state."""
+import json
+import subprocess
+
+SERVICE = 'org.freedesktop.NetworkManager'
+ROOT = '/org/freedesktop/NetworkManager'
+ACTIVE = SERVICE + '.Connection.Active'
+
+def get_property(path, interface, name):
+    result = subprocess.run(['busctl', '--system', '--json=short', 'get-property',
+                             SERVICE, path, interface, name],
+                            capture_output=True, text=True, timeout=3, check=True)
+    return json.loads(result.stdout)['data']
+
+def connection_kind(connection_type):
+    if connection_type in ('802-11-wireless', 'wifi'):
+        return 'wifi', 'wifi', 'Wi-Fi'
+    if connection_type in ('802-3-ethernet', 'ethernet', 'bridge', 'bond', 'vlan', 'team', 'infiniband'):
+        return 'ethernet', 'settings_ethernet', 'Ethernet'
+    if connection_type in ('gsm', 'cdma'):
+        return 'cellular', 'signal_cellular_alt', 'Cellular'
+    if connection_type == 'bluetooth':
+        return 'bluetooth', 'bluetooth_connected', 'Bluetooth tethering'
+    if connection_type in ('vpn', 'wireguard', 'tun', 'ip-tunnel'):
+        return 'vpn', 'vpn_lock', 'VPN'
+    return 'other', 'network_check', 'Network'
+
+def snapshot():
+    primary = get_property(ROOT, SERVICE, 'PrimaryConnection')
+    if primary == '/':
+        return {'available': True, 'connected': False, 'kind': 'none',
+                'icon': 'signal_wifi_off', 'label': 'No network connection'}
+    kind, icon, label = connection_kind(get_property(primary, ACTIVE, 'Type'))
+    name = get_property(primary, ACTIVE, 'Id')
+    devices = get_property(primary, ACTIVE, 'Devices')
+    interface = get_property(devices[0], SERVICE + '.Device', 'Interface') if devices else ''
+    return {'available': True, 'connected': True, 'kind': kind, 'icon': icon,
+            'label': label, 'name': name, 'interface': interface}
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(snapshot()))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print(json.dumps({'available': False}))

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The Alvarium install ISO's live session: the Alvarium installer, full screen, in
+# sway (/etc/alvarium/live-sway.conf). Runs as root on the live system (there is nothing else on it).
+#   alvarium-live-session            open the installer
+#   alvarium-live-session --dry-run  open it, but change nothing
+set -u
+log=/var/log/alvarium-installer.log
+dry_run=0
+[[ "${1:-}" == --dry-run ]] && dry_run=1
+export XDG_SESSION_TYPE=wayland
+export ALVARIUM_INSTALLER_MODE=system
+export ALVARIUM_INSTALLER_DRY_RUN=$dry_run
+# Virtual machines and unsupported cards fall back to software rendering.
+export WLR_RENDERER_ALLOW_SOFTWARE=1
+export WLR_NO_HARDWARE_CURSORS=1
+echo "Opening the Alvarium installer. Log: $log"
+: >"$log"
+# Ctrl+Alt+F2 still switches to a text console. --unsupported-gpu only matters
+# if NVIDIA's own driver is ever loaded; nouveau and the rest don't need it.
+dbus-run-session -- sway --unsupported-gpu -c /etc/alvarium/live-sway.conf >>"$log" 2>&1
+echo
+echo "The Alvarium installer closed. Its log is $log."
+echo "Run alvarium-live-session to open it again, or archinstall for Arch's own installer."

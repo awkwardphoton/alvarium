@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+config_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p -- "$applications_dir"
+python3 - "$config_dir" "$applications_dir" <<'PY'
+from pathlib import Path
+import sys
+launcher = str(Path(sys.argv[1]) / 'scripts/file-explorer')
+quoted = launcher.replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
+target = Path(sys.argv[2]) / 'org.alvarium.Files.desktop'
+target.write_text(f'''[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Alvarium Files
+GenericName=File Manager
+Comment=Browse local files and folders
+Exec="{quoted}" %u
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;explorer;alvarium;
+MimeType=inode/directory;
+StartupNotify=false
+''')
+print(target)
+PY
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$applications_dir"
+fi

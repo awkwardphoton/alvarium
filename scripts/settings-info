@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+import json
+import platform
+import shutil
+from pathlib import Path
+
+os_name = 'Linux'
+for line in Path('/etc/os-release').read_text().splitlines():
+    if line.startswith('PRETTY_NAME='):
+        os_name = line.split('=', 1)[1].strip('"')
+disk = shutil.disk_usage(Path.home())
+storage = {'usedPercent':round(disk.used / disk.total * 100), 'remainingGB':round(disk.free / 1_000_000_000, 1)}
+print(json.dumps({'storage':storage, 'os': os_name, 'kernel': platform.release(), 'hostname': platform.node(),
+                  'architecture': platform.machine(), 'pavucontrol': bool(shutil.which('pavucontrol')),
+                  'blueman': bool(shutil.which('blueman-manager'))}))

@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Stands in for scripts/display in display-settings-runtime: one fake TV,
+calls logged to $XDG_RUNTIME_DIR/fake-display.log, never touches Hyprland."""
+import json, os, sys
+DIR = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
+STATE, LOG = os.path.join(DIR, 'fake-display.json'), os.path.join(DIR, 'fake-display.log')
+modes = [{'width': 3840, 'height': 2160, 'refresh': 60.0, 'mode': '3840x2160@60.00', 'preferred': True},
+         {'width': 3840, 'height': 2160, 'refresh': 30.0, 'mode': '3840x2160@30.00', 'preferred': False},
+         {'width': 1920, 'height': 1080, 'refresh': 60.0, 'mode': '1920x1080@60.00', 'preferred': False}]
+try:
+    current = json.load(open(STATE))
+except (OSError, ValueError):
+    current = {'name': 'HDMI-A-1', 'mode': '1920x1080@60.00', 'scale': 1, 'transform': 0}
+def describe():
+    size, refresh = current['mode'].split('@')
+    width, height = map(int, size.split('x'))
+    return {'name': 'HDMI-A-1', 'title': 'Test TV', 'description': 'Test TV', 'key': 'desc:Test TV',
+            'width': width, 'height': height, 'refresh': float(refresh), 'mode': current['mode'],
+            'scale': current['scale'], 'transform': current['transform'], 'physicalWidth': 1100,
+            'physicalHeight': 620, 'diagonalInches': 50, 'tv': True, 'nativeWidth': 3840,
+            'nativeHeight': 2160, 'recommendedScale': 2, 'modes': modes, 'saved': False}
+action = sys.argv[1]
+with open(LOG, 'a') as log:
+    log.write(' '.join(sys.argv[1:]) + '\n')
+if action == 'list':
+    print(json.dumps({'monitors': [describe()]}))
+elif action == 'apply':
+    current.update(json.loads(sys.argv[2]))
+    json.dump(current, open(STATE, 'w'))
+    print(json.dumps({'monitor': describe()}))
+elif action == 'save':
+    print(json.dumps({'monitor': dict(describe(), saved=True)}))

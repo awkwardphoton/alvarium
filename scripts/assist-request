@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Stream one chat request from an OpenAI-compatible server, such as KoboldCpp.
+
+    assist-request --endpoint http://127.0.0.1:5002/v1 [--model ID] [--unit NAME] --request JSON
+
+The request is {"system": "...", "prompt": "...", "maxTokens": 400, "thinking":
+false}, or "messages": [{"role": "user"|"assistant", "content": "..."}] in place
+of "prompt" for a conversation, where a turn may add "images": ["/path.png"]
+for a model that can see, and "temperature" and "top_p" may tune sampling;
+"thinking": false asks models that reason, such as Qwen, to answer
+directly, by sending reasoning_effort "none", which KoboldCpp honours. Prints
+one JSON object per line as the reply arrives:
+
+    {"event": "starting", "unit": "..."}     the server was down; its user unit is starting
+    {"event": "started", "unit": "..."}      that unit is now serving
+    {"event": "model", "model": "..."}       the model that answers
+    {"event": "thinking", "text": "..."}     a piece of the model's reasoning
+    {"event": "text", "text": "..."}         a piece of the answer
+    {"event": "rewind"}                      the answer so far was really reasoning; start it again
+    {"event": "done", "reason": "stop"}      the reply is complete
+    {"event": "error", "message": "..."}     the request failed
+
+Reasoning arrives either as the server's reasoning_content field or inside
+<think> tags in the answer; both are reported as thinking.
+
+With --unit, a server that can't be reached is started as that systemd user
+unit (koboldcpp, for example) and given --start-timeout seconds to load.
+"""
+import argparse
+import base64
+import json
+import pathlib
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+def emit(event, **fields):
+    print(json.dumps({"event": event, **fields}), flush=True)
+
+
+def first_model(endpoint, timeout):
+    with urllib.request.urlopen(endpoint + "/models", timeout=timeout) as response:
+        models = json.load(response).get("data") or []
+    if not models:
+        raise RuntimeError("the server has no model loaded")
+    return models[0]["id"]
+
+
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+
+
+def content_for(turn):
+    """A turn's content: plain text, or text and images in OpenAI's parts form."""
+    images = turn.get("images") or []
+    if not images:
+        return turn.get("content") or ""
+    parts = [{"type": "text", "text": turn.get("content") or "What's in this image?"}]
+    for path in images:
+        path = pathlib.Path(path)
+        kind = IMAGE_TYPES.get(path.suffix.lower())
+        if not kind:
+            raise RuntimeError(f"{path.name} isn't an image the model can read")
+        data = base64.b64encode(path.read_bytes()).decode()
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{kind};base64,{data}"}})
+    return parts
+
+
+def can_see(endpoint):
+    """Whether a KoboldCpp server has vision loaded; None when it can't say."""
+    try:
+        with urllib.request.urlopen(endpoint.removesuffix("/v1") + "/api/extra/version", timeout=2) as response:
+            vision = json.load(response).get("vision")
+            return None if vision is None else bool(vision)
+    except (OSError, ValueError):
+        return None
+
+
+def reachable(endpoint):
+    try:
+        with urllib.request.urlopen(endpoint + "/models", timeout=2) as response:
+            return bool(json.load(response).get("data"))
+    except (OSError, ValueError):
+        return False
+
+
+def start_unit(endpoint, unit, timeout):
+    """Starts the server's user unit and waits until it lists a model."""
+    emit("starting", unit=unit)
+    started = subprocess.run(["systemctl", "--user", "start", unit], capture_output=True, text=True)
+    if started.returncode:
+        raise RuntimeError(f"Couldn't start {unit}: {started.stderr.strip() or 'systemctl failed'}")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if reachable(endpoint):
+            emit("started", unit=unit)
+            return
+        state = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True).stdout.strip()
+        if state == "failed":
+            raise RuntimeError(f"{unit} failed while loading the model")
+        time.sleep(1)
+    raise RuntimeError(f"{unit} didn't finish loading within {int(timeout)} seconds")
+
+
+class ThinkSplitter:
+    """Separates <think>…</think> spans from answer text across chunk boundaries.
+
+    Qwen, with its reasoning budget spent, sometimes writes an answer, closes
+    a think block it never opened, then answers again. A bare </think> in the
+    answer means everything before it was really thinking: feed() reports it
+    as ("rewind", ""), and the caller moves the text so far into reasoning.
+    """
+
+    OPEN, CLOSE = "<think>", "</think>"
+
+    def __init__(self):
+        self.thinking = False
+        self.pending = ""
+
+    def feed(self, text):
+        self.pending += text
+        out = []
+        while self.pending:
+            tags = [self.CLOSE] if self.thinking else [self.OPEN, self.CLOSE]
+            found = [(self.pending.find(tag), tag) for tag in tags if self.pending.find(tag) >= 0]
+            if found:
+                index, tag = min(found)
+                if index:
+                    out.append(("thinking" if self.thinking else "text", self.pending[:index]))
+                self.pending = self.pending[index + len(tag):]
+                if tag == self.CLOSE and not self.thinking:
+                    out.append(("rewind", ""))
+                else:
+                    self.thinking = not self.thinking
+                continue
+            # Hold back a possible partial tag at the end of the chunk.
+            keep = max((n for tag in tags for n in range(len(tag) - 1, 0, -1) if self.pending.endswith(tag[:n])), default=0)
+            ready = self.pending[:len(self.pending) - keep]
+            if ready:
+                out.append(("thinking" if self.thinking else "text", ready))
+            self.pending = self.pending[len(ready):]
+            break
+        return out
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--model", default="")
+    parser.add_argument("--request", required=True)
+    parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument("--unit", default="")
+    parser.add_argument("--start-timeout", type=float, default=120)
+    args = parser.parse_args()
+    endpoint = args.endpoint.rstrip("/")
+    try:
+        request = json.loads(args.request)
+        if args.unit and not reachable(endpoint):
+            start_unit(endpoint, args.unit, args.start_timeout)
+        model = args.model or first_model(endpoint, 5)
+        emit("model", model=model)
+        wants_images = any(turn.get("images") for turn in request.get("messages") or [])
+        if wants_images and can_see(endpoint) is False:
+            raise RuntimeError("Your model server can't read images. Start it with a vision projector (KoboldCpp's --mmproj).")
+        messages = []
+        if request.get("system"):
+            messages.append({"role": "system", "content": request["system"]})
+        # A conversation passes its earlier turns as messages, ending with
+        # the newest user turn; a single question passes prompt.
+        for turn in request.get("messages") or []:
+            if turn.get("role") in ("user", "assistant", "system") and (turn.get("content") or turn.get("images")):
+                messages.append({"role": turn["role"], "content": content_for(turn)})
+        if request.get("prompt"):
+            messages.append({"role": "user", "content": request["prompt"]})
+        payload = {"model": model, "messages": messages, "stream": True,
+                   "max_tokens": int(request.get("maxTokens", 400))}
+        for key in ("temperature", "top_p"):
+            if isinstance(request.get(key), (int, float)):
+                payload[key] = request[key]
+        if request.get("thinking") is False:
+            payload["reasoning_effort"] = "none"
+        body = json.dumps(payload).encode()
+        http = urllib.request.Request(endpoint + "/chat/completions", data=body, method="POST",
+                                      headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+        splitter = ThinkSplitter()
+        reason = "stop"
+        with urllib.request.urlopen(http, timeout=args.timeout) as response:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                choice = (json.loads(data).get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                if delta.get("reasoning_content"):
+                    emit("thinking", text=delta["reasoning_content"])
+                for kind, text in splitter.feed(delta.get("content") or ""):
+                    if kind == "rewind":
+                        emit("rewind")
+                    else:
+                        emit(kind, text=text)
+                reason = choice.get("finish_reason") or reason
+        emit("done", reason=reason)
+    except urllib.error.HTTPError as error:
+        emit("error", message=f"The server answered {error.code}: {error.read().decode('utf-8', 'replace')[:200]}")
+        return 1
+    except urllib.error.URLError as error:
+        emit("error", message=f"Couldn't reach {endpoint}: {error.reason}")
+        return 1
+    except Exception as error:  # noqa: BLE001 - every failure is reported to the shell
+        emit("error", message=str(error))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Material 3 Generative Wallpaper Studio</title>
+    <style>
+        :root {
+            --bg-color: #141316;
+            --surface: #1c1b1f;
+            --on-surface: #e6e1e5;
+            --primary-container: #4f378b;
+            --on-primary-container: #eaddff;
+            --secondary-container: #332d41;
+            --accent: #2196f3;
+            --border: #49454f;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--on-surface);
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* Sidebar Control Panel */
+        #sidebar {
+            width: 320px;
+            background: var(--surface);
+            border-right: 1px solid var(--border);
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 24px;
+            overflow-y: auto;
+            flex-shrink: 0;
+        }
+
+        h1 {
+            font-size: 1.5rem;
+            font-weight: 600;
+            margin-bottom: 8px;
+            background: linear-gradient(45deg, #a8c7fa, #7fc9ff);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        label {
+            font-size: 0.85rem;
+            color: #cac4d0;
+            font-weight: 500;
+        }
+
+        .slider-container {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        input[type="range"] {
+            flex-grow: 1;
+            accent-color: var(--accent);
+            cursor: pointer;
+        }
+
+        .value-display {
+            font-size: 0.85rem;
+            min-width: 24px;
+            text-align: right;
+            color: #938f99;
+        }
+
+        /* Palette Picker */
+        .palette-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 10px;
+        }
+
+        .palette-btn {
+            aspect-ratio: 1;
+            border-radius: 50%;
+            border: 2px solid transparent;
+            cursor: pointer;
+            background: #fff;
+            position: relative;
+            overflow: hidden;
+            transition: transform 0.2s, border-color 0.2s;
+        }
+
+        .palette-btn:hover {
+            transform: scale(1.05);
+        }
+
+        .palette-btn.active {
+            border-color: #fff;
+            box-shadow: 0 0 8px rgba(255,255,255,0.4);
+        }
+
+        .palette-btn span {
+            position: absolute;
+            width: 50%;
+            height: 100%;
+            top: 0;
+        }
+        .palette-btn span.left { left: 0; }
+        .palette-btn span.right { right: 0; }
+
+        /* Buttons */
+        button.action-btn {
+            background: #3b383e;
+            color: #e6e1e5;
+            border: 1px solid var(--border);
+            padding: 12px;
+            border-radius: 100px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        button.action-btn:hover {
+            background: #49454f;
+        }
+
+        button.primary-btn {
+            background: #a8c7fa;
+            color: #062e6f;
+            border: none;
+        }
+
+        button.primary-btn:hover {
+            background: #c2e7ff;
+        }
+
+        /* Viewport Canvas Area */
+        #workspace {
+            flex-grow: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 40px;
+            background: #0f0e11;
+            position: relative;
+        }
+
+        .canvas-container {
+            width: 100%;
+            max-width: 1100px;
+            aspect-ratio: 16 / 9;
+            box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+            border-radius: 12px;
+            overflow: hidden;
+            background: #000;
+            position: relative;
+        }
+
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        /* Responsive */
+        @media (max-width: 900px) {
+            body {
+                flex-direction: column;
+            }
+            #sidebar {
+                width: 100%;
+                height: 40vh;
+                border-right: none;
+                border-bottom: 1px solid var(--border);
+            }
+            #workspace {
+                height: 60vh;
+                padding: 16px;
+            }
+        }
+    </style>
+</head>
+<body>
+
+    <div id="sidebar">
+        <div>
+            <h1>Material 3 Studio</h1>
+            <p style="font-size: 0.8rem; color: #938f99;">Desktop Generative Art</p>
+        </div>
+
+        <div class="control-group">
+            <label>Color Palette</label>
+            <div class="palette-grid" id="paletteGrid"></div>
+        </div>
+
+        <div class="control-group">
+            <label>Shape Density</label>
+            <div class="slider-container">
+                <input type="range" id="densitySlider" min="5" max="30" value="12">
+                <span class="value-display" id="densityVal">12</span>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label>Scaling Variety</label>
+            <div class="slider-container">
+                <input type="range" id="scaleSlider" min="10" max="100" value="50">
+                <span class="value-display" id="scaleVal">50%</span>
+            </div>
+        </div>
+
+        <div class="control-group" style="margin-top: auto; gap: 12px;">
+            <button class="action-btn" id="randomizeBtn">
+                🎲 Randomize Composition
+            </button>
+            <button class="action-btn primary-btn" id="downloadBtn">
+                📥 Download Wallpaper (16:9)
+            </button>
+        </div>
+    </div>
+
+    <div id="workspace">
+        <div class="canvas-container">
+            <canvas id="canvas" width="1920" height="1080"></canvas>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+
+        // Material 3-inspired Tonal Palettes
+        const palettes = [
+            { name: "Nordic Blue", bg: "#e8f0fe", colors: ["#1967d2", "#1a73e8", "#4285f4", "#8ab4f8", "#adcbfa", "#d2e3fc"] },
+            { name: "M3 Baseline", bg: "#fbebff", colors: ["#6750a4", "#7f67be", "#9a82db", "#b69df7", "#d0bcff", "#eaddff"] },
+            { name: "Forest Moss", bg: "#f1f5f0", colors: ["#2d6a4f", "#40916c", "#52b788", "#74c69d", "#95d5b2", "#b7e4c7"] },
+            { name: "Oceanic Deep", bg: "#e0f2f1", colors: ["#004d40", "#00695c", "#00796b", "#00897b", "#009688", "#26a69a"] },
+            { name: "Terracotta Sunset", bg: "#fdf2ee", colors: ["#b06000", "#d84315", "#e64a19", "#f4511e", "#ff7043", "#ff8a65"] },
+            { name: "Cyber Lavender", bg: "#121016", colors: ["#bb86fc", "#3700b3", "#6200ee", "#03dac6", "#018786", "#140e24"] },
+            { name: "Midnight Navy", bg: "#0d1b2a", colors: ["#1b263b", "#415a77", "#778da9", "#e0e1dd", "#1e3a8a", "#3b82f6"] }
+        ];
+
+        let activePaletteIndex = 0;
+        let shapes = [];
+        let globalSeed = Math.random();
+
+        // UI Element References
+        const paletteGrid = document.getElementById('paletteGrid');
+        const densitySlider = document.getElementById('densitySlider');
+        const densityVal = document.getElementById('densityVal');
+        const scaleSlider = document.getElementById('scaleSlider');
+        const scaleVal = document.getElementById('scaleVal');
+        const randomizeBtn = document.getElementById('randomizeBtn');
+        const downloadBtn = document.getElementById('downloadBtn');
+
+        function initPalettes() {
+            palettes.forEach((p, index) => {
+                const btn = document.createElement('button');
+                btn.className = `palette-btn ${index === activePaletteIndex ? 'active' : ''}`;
+                btn.title = p.name;
+                
+                const left = document.createElement('span');
+                left.className = 'left';
+                left.style.backgroundColor = p.colors[0];
+                
+                const right = document.createElement('span');
+                right.className = 'right';
+                right.style.backgroundColor = p.colors[p.colors.length - 2];
+                
+                btn.appendChild(left);
+                btn.appendChild(right);
+                
+                btn.addEventListener('click', () => {
+                    document.querySelectorAll('.palette-btn').forEach(b => b.classList.remove('active'));
+                    btn.classList.add('active');
+                    activePaletteIndex = index;
+                    generateShapes();
+                    draw();
+                });
+                paletteGrid.appendChild(btn);
+            });
+        }
+
+        // Custom shape drawing routines
+        function drawSquircle(ctx, x, y, size, r) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.quadraticCurveTo(x, y, x, y + r);
+            ctx.lineTo(x, y + size - r);
+            ctx.quadraticCurveTo(x, y + size, x + r, y + size);
+            ctx.lineTo(x + size - r, y + size);
+            ctx.quadraticCurveTo(x + size, y + size, x + size, y + size - r);
+            ctx.lineTo(x + size, y + r);
+            ctx.quadraticCurveTo(x + size, y, x + size - r, y);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        function drawPill(ctx, x, y, width, height) {
+            const radius = Math.min(width, height) / 2;
+            ctx.beginPath();
+            ctx.roundRect(x - width/2, y - height/2, width, height, radius);
+            ctx.fill();
+        }
+
+        function drawSparkle(ctx, x, y, size) {
+            ctx.beginPath();
+            ctx.moveTo(x, y - size);
+            ctx.quadraticCurveTo(x, y, x + size, y);
+            ctx.quadraticCurveTo(x, y, x, y + size);
+            ctx.quadraticCurveTo(x, y, x - size, y);
+            ctx.quadraticCurveTo(x, y, x, y - size);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        function drawScallop(ctx, cx, cy, r, points, depth) {
+            ctx.beginPath();
+            for (let i = 0; i <= points * 2; i++) {
+                let angle = (i * Math.PI) / points;
+                let currR = r + (i % 2 === 0 ? depth : -depth);
+                let x = cx + Math.cos(angle) * currR;
+                let y = cy + Math.sin(angle) * currR;
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        // Random generator tied to a seed
+        function sRandom() {
+            let x = Math.sin(globalSeed++) * 10000;
+            return x - Math.floor(x);
+        }
+
+        function generateShapes() {
+            shapes = [];
+            const density = parseInt(densitySlider.value);
+            const scaleMultiplier = parseInt(scaleSlider.value) / 50; 
+            const palette = palettes[activePaletteIndex];
+
+            for (let i = 0; i < density; i++) {
+                const type = ["squircle", "pill", "sparkle", "scallop", "blob"][Math.floor(sRandom() * 5)];
+                const color = palette.colors[Math.floor(sRandom() * palette.colors.length)];
+                
+                shapes.push({
+                    type,
+                    x: sRandom() * canvas.width,
+                    y: sRandom() * canvas.height,
+                    size: (100 + sRandom() * 250) * scaleMultiplier,
+                    aspect: 0.3 + sRandom() * 0.7, // Only for pills
+                    rot: sRandom() * Math.PI * 2,
+                    color,
+                    opacity: 0.15 + sRandom() * 0.85
+                });
+            }
+        }
+
+        function draw() {
+            const palette = palettes[activePaletteIndex];
+            ctx.fillStyle = palette.bg;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            shapes.forEach(shape => {
+                ctx.save();
+                ctx.translate(shape.x, shape.y);
+                ctx.rotate(shape.rot);
+                ctx.fillStyle = shape.color;
+                ctx.globalAlpha = shape.opacity;
+
+                if (shape.type === "squircle") {
+                    drawSquircle(ctx, -shape.size/2, -shape.size/2, shape.size, shape.size * 0.4);
+                } else if (shape.type === "pill") {
+                    drawPill(ctx, 0, 0, shape.size * 2, shape.size * 0.6);
+                } else if (shape.type === "sparkle") {
+                    drawSparkle(ctx, 0, 0, shape.size * 0.6);
+                } else if (shape.type === "scallop") {
+                    drawScallop(ctx, 0, 0, shape.size/2, 10, 15);
+                } else if (shape.type === "blob") {
+                    // Blob drawing 
+                    ctx.beginPath();
+                    for (let angle = 0; angle < Math.PI * 2; angle += 0.1) {
+                        let offset = Math.sin(angle * 5) * (shape.size * 0.12);
+                        let r = (shape.size / 2) + offset;
+                        let x = Math.cos(angle) * r;
+                        let y = Math.sin(angle) * r;
+                        if (angle === 0) ctx.moveTo(x, y);
+                        else ctx.lineTo(x, y);
+                    }
+                    ctx.closePath();
+                    ctx.fill();
+                }
+                ctx.restore();
+            });
+        }
+
+        // Live updating based on input
+        function updateAll() {
+            densityVal.textContent = densitySlider.value;
+            scaleVal.textContent = scaleSlider.value + "%";
+            generateShapes();
+            draw();
+        }
+
+        // Event Handlers
+        densitySlider.addEventListener('input', updateAll);
+        scaleSlider.addEventListener('input', updateAll);
+        randomizeBtn.addEventListener('click', () => {
+            globalSeed = Math.random();
+            generateShapes();
+            draw();
+        });
+
+        downloadBtn.addEventListener('click', () => {
+            const image = canvas.toDataURL("image/png");
+            const link = document.createElement('a');
+            link.download = `material3-desktop-wallpaper-${Date.now()}.png`;
+            link.href = image;
+            link.click();
+        });
+
+        // Initialize App
+        initPalettes();
+        generateShapes();
+        draw();
+    </script>
+</body>
+</html>

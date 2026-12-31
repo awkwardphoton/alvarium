@@ -1,0 +1,1320 @@
+#!/usr/bin/env python3
+"""Alvarium's Muse gadget: lets Muse, on your phone, reach this desktop, and lets
+the assistant use Muse as its model.
+
+    muse-gadget setup        fetch Meta's muse-gadget-sdk at a pinned commit into
+                             a virtualenv, and write the alvarium-muse user unit
+    muse-gadget token        save the SDK token from gadgets.muse.ai (read from stdin,
+                             or with --clipboard, the one you copied)
+    muse-gadget pair         open Bluetooth pairing for the Muse app (once)
+    muse-gadget run          stay connected (what the alvarium-muse unit runs)
+    muse-gadget call         a live voice call with Muse, on the default microphone
+                             and speakers, printing JSON events (see cmd_call)
+    muse-gadget status       whether it's set up, paired and connected
+    muse-gadget unpair       forget the pairing
+
+Unlike the SDK's own gadget, this one tells Muse only about the commands
+below, and refuses anything else, so Muse can't run shell commands or reach
+files outside its own folder. The first five call the shell's `remote` IPC
+target (modules/remote/RemoteControl.qml) or the lock screen:
+
+    alvarium.notifications    the current notifications
+    alvarium.now_playing      what's playing
+    alvarium.media            play-pause, play, pause, next or previous
+    alvarium.lock             lock the screen
+    alvarium.show_message     show a notification on the desktop
+    alvarium.files.list       what's in Muse's folder, ~/Muse
+    alvarium.files.read       read a file there
+    alvarium.files.add        add a new file there (never replaces one)
+
+Muse's folder (ALVARIUM_MUSE_FOLDER, default ~/Muse) is the only place it can
+reach: paths are relative to it, and a path leading out of it (.., a link,
+a hidden name) is refused. Nothing there can be deleted, replaced or run, and
+you get a notification for each file Muse adds.
+
+The assistant reaches Muse through the SDK's local socket, at
+$XDG_RUNTIME_DIR/alvarium-muse.sock (scripts/assist-muse). Pairing and state live
+in ~/.local/state/alvarium/muse; the SDK and its virtualenv in
+~/.local/share/alvarium/muse.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SHELL = ROOT / "shell.qml"
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "alvarium" / "muse"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "alvarium" / "muse"
+VENV = DATA / "venv"
+SDK = DATA / "sdk"
+SDK_REPO = "https://github.com/meta/muse-gadget-sdk"
+# Seconds a call started by "Hey Muse" waits for you to speak, as the SDK's own.
+WAKE_SPEECH_TIMEOUT = 5.0
+# The SDK version this gadget was written against; update it deliberately.
+SDK_COMMIT = "b09e6df2566593e463a9181512e1d3314ec480c9"
+UNIT = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "systemd" / "user" / "alvarium-muse.service"
+MODEL_ID = "alvarium-desktop"
+MODEL_NAME = "Alvarium desktop"
+# Muse's own folder: what it lists, reads and adds files to.
+FOLDER = Path(os.environ.get("ALVARIUM_MUSE_FOLDER") or HOME / "Muse")
+READ_CHUNK = 64 * 1024
+ADD_MAX = 1024 * 1024
+LIST_MAX = 500
+
+
+def socket_path() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "alvarium-muse.sock"
+
+
+def environment() -> None:
+    """Point the SDK at Alvarium's own state and socket."""
+    os.environ["MUSEGADGET_STATE_DIR"] = str(STATE)
+    os.environ["MUSEGADGET_SOCKET"] = str(socket_path())
+    # Crash reports to Meta stay off.
+    os.environ.setdefault("MUSEGADGET_ERROR_REPORT", "0")
+
+
+# -- Commands Muse may call -------------------------------------------------
+
+COMMANDS = {
+    "alvarium.notifications": {
+        "description": "The notifications currently on the owner's Alvarium desktop, newest first, as 'App: title — text' lines.",
+        "required": {}, "optional": {},
+    },
+    "alvarium.now_playing": {
+        "description": "What is playing on the desktop: player, title, artist, album and whether it is playing.",
+        "required": {}, "optional": {},
+    },
+    "alvarium.media": {
+        "description": "Control the desktop's media player.",
+        "required": {"action": {"type": "string", "description": "One of play-pause, play, pause, next, previous."}},
+        "optional": {},
+    },
+    "alvarium.lock": {
+        "description": "Lock the desktop's screen.",
+        "required": {}, "optional": {},
+    },
+    "alvarium.show_message": {
+        "description": "Show a notification on the desktop, such as a note or a link for the owner to open there.",
+        "required": {"text": {"type": "string", "description": "The message, up to 2000 characters."}},
+        "optional": {"title": {"type": "string", "description": "A short title. Default: Muse."}},
+    },
+    "alvarium.files.list": {
+        "description": "List the files and folders in your folder on the owner's desktop (~/Muse), "
+                       "with sizes and when each was last changed.",
+        "required": {},
+        "optional": {"path": {"type": "string", "description": "A folder inside it, like 'notes'. Default: the folder itself."}},
+    },
+    "alvarium.files.read": {
+        "description": "Read a file in your folder on the desktop, up to 64 KiB at a time. Text comes back as text, "
+                       "anything else base64-encoded. Call again with next_offset until eof is true.",
+        "required": {"path": {"type": "string", "description": "The file, relative to the folder, like 'notes/list.md'."}},
+        "optional": {
+            "offset": {"type": "integer", "description": "Byte offset to read from. Default 0."},
+            "limit": {"type": "integer", "description": "Bytes to read, up to 65536."},
+        },
+    },
+    "alvarium.files.add": {
+        "description": "Add a new file to your folder on the desktop, up to 1 MiB, with text or base64 data. "
+                       "It never replaces a file: if the name is taken, a number is added and the name used "
+                       "comes back. Missing folders in the path are made. The owner is notified.",
+        "required": {"path": {"type": "string", "description": "The new file, relative to the folder, like 'recipes/soup.md'."}},
+        "optional": {
+            "text": {"type": "string", "description": "The file's text."},
+            "data_b64": {"type": "string", "description": "Or its bytes, base64-encoded (for images and other files)."},
+        },
+    },
+}
+MEDIA_ACTIONS = ("play-pause", "play", "pause", "next", "previous")
+GUIDE = """# Alvarium desktop
+
+The owner's Linux desktop, running the Alvarium shell. Use it to check or
+control the desktop while they're away from it.
+
+- `alvarium.notifications`: what's waiting on the desktop.
+- `alvarium.now_playing` and `alvarium.media`: see and control the music or video playing.
+- `alvarium.lock`: lock the screen.
+- `alvarium.show_message`: put a note or link on the screen for later.
+- `alvarium.files.list`, `alvarium.files.read` and `alvarium.files.add`: your own
+  folder on the desktop, ~/Muse. Save notes, lists, drafts or anything the
+  owner asks you to keep there, and read what they drop in for you. Paths
+  are relative to the folder. You can add files but not change or delete
+  them: to update one, add a new version.
+
+This device can't run shell commands, reach files outside that folder, or
+take screenshots: only the commands above exist.
+"""
+
+
+def ipc(*args: str) -> str:
+    result = subprocess.run(["quickshell", "ipc", "-p", str(SHELL), "call", *args],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout).strip() or "the Alvarium shell didn't answer")
+    return result.stdout.strip()
+
+
+def ok(payload: dict) -> dict:
+    return {"ok": True, "payload": payload}
+
+
+def refuse(message: str) -> dict:
+    return {"ok": False, "error": message}
+
+
+def check_params(name: str, params: object) -> dict:
+    """The declared parameters, or ValueError."""
+    spec = COMMANDS[name]
+    if not isinstance(params, dict):
+        raise ValueError("params must be an object")
+    for key in spec["required"]:
+        if key not in params:
+            raise ValueError(f"{key} is required")
+    checked = {}
+    for key, field in {**spec["required"], **spec["optional"]}.items():
+        if key in params:
+            value = params[key]
+            if field["type"] == "string" and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            if field["type"] == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValueError(f"{key} must be a whole number")
+            checked[key] = params[key]
+    return checked
+
+
+def handle(name: str, params: object, call=ipc, notify=None) -> dict:
+    """Run one command from Muse. Anything not in COMMANDS is refused."""
+    if name not in COMMANDS:
+        return refuse(f"{name} isn't available on this device")
+    try:
+        params = check_params(name, params)
+        if name == "alvarium.notifications":
+            return ok({"notifications": json.loads(call("remote", "notifications") or "[]")})
+        if name == "alvarium.now_playing":
+            return ok(json.loads(call("remote", "nowPlaying") or "{}"))
+        if name == "alvarium.media":
+            if params["action"] not in MEDIA_ACTIONS:
+                return refuse("action must be one of " + ", ".join(MEDIA_ACTIONS))
+            answer = json.loads(call("remote", "media", params["action"]) or "{}")
+            return ok({}) if answer.get("ok") else refuse(answer.get("error") or "the player refused")
+        if name == "alvarium.lock":
+            call("lockscreen", "lock")
+            return ok({})
+        if name == "alvarium.show_message":
+            text = params["text"].strip()[:2000]
+            if not text:
+                return refuse("text is empty")
+            title = (params.get("title") or "Muse").strip()[:120] or "Muse"
+            (notify or show_notification)(title, text)
+            return ok({})
+        if name == "alvarium.files.list":
+            return files_list(params.get("path", ""))
+        if name == "alvarium.files.read":
+            return files_read(params["path"], params.get("offset", 0), params.get("limit", READ_CHUNK))
+        if name == "alvarium.files.add":
+            return files_add(params["path"], params.get("text"), params.get("data_b64"), notify or show_notification)
+    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+        return refuse(str(error) or type(error).__name__)
+    return refuse(f"{name} isn't available on this device")
+
+
+# -- Muse's folder ------------------------------------------------------------
+
+def folder_parts(path: str) -> list[str]:
+    """A path inside Muse's folder as its names, or ValueError if it could
+    lead anywhere else: absolute, .., hidden or odd names."""
+    if not isinstance(path, str) or "\0" in path or "\\" in path:
+        raise ValueError("that isn't a path in your folder")
+    if path.startswith("/") or path.startswith("~"):
+        raise ValueError("paths are relative to your folder, like 'notes/list.md'")
+    parts = [part for part in path.strip().split("/") if part not in ("", ".")]
+    for part in parts:
+        if part == ".." or part.startswith(".") or len(part.encode()) > 255 or any(ord(c) < 32 for c in part):
+            raise ValueError(f"'{part}' isn't allowed in a path")
+    return parts
+
+
+def folder_path(path: str, *, want: str | None = None) -> Path:
+    """Where `path` is inside Muse's folder, checked one name at a time so
+    no link (or link to a folder) can lead out of it. `want` is "file" or
+    "dir" for something that must exist and be that."""
+    import stat
+    root = FOLDER
+    root.mkdir(mode=0o700, exist_ok=True)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("your folder isn't a plain folder")
+    here = root
+    parts = folder_parts(path)
+    for index, part in enumerate(parts):
+        here = here / part
+        try:
+            info = os.lstat(here)
+        except FileNotFoundError:
+            if want:
+                raise ValueError(f"there's no {path.strip('/')} in your folder")
+            return here
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"{part} is a link, which you can't follow")
+        last = index == len(parts) - 1
+        if not last and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{part} isn't a folder")
+        if last and want == "file" and not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path.strip('/')} isn't a file")
+        if last and want == "dir" and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{path.strip('/')} isn't a folder")
+    return here
+
+
+def files_list(path: str = "") -> dict:
+    import datetime
+    import stat
+    folder = folder_path(path, want="dir") if folder_parts(path) else folder_path("")
+    entries = []
+    with os.scandir(folder) as found:
+        for entry in found:
+            if entry.name.startswith("."):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            kind = "folder" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else None
+            if kind is None:
+                continue  # links and anything else aren't Muse's to see
+            entries.append({"name": entry.name, "type": kind, **({"size": info.st_size} if kind == "file" else {}),
+                            "modified": datetime.datetime.fromtimestamp(info.st_mtime).astimezone().isoformat(timespec="seconds")})
+    entries.sort(key=lambda item: (item["type"] != "folder", item["name"].lower()))
+    return ok({"folder": "/".join(folder_parts(path)) or ".", "entries": entries[:LIST_MAX],
+               "truncated": len(entries) > LIST_MAX})
+
+
+def files_read(path: str, offset: int = 0, limit: int = READ_CHUNK) -> dict:
+    import base64
+    file = folder_path(path, want="file")
+    if offset < 0:
+        raise ValueError("offset can't be negative")
+    limit = max(1, min(limit, READ_CHUNK))
+    # Opened without following a link, in case one appeared since the check.
+    descriptor = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        handle.seek(offset)
+        data = handle.read(limit)
+    end = offset + len(data)
+    result = {"path": "/".join(folder_parts(path)), "size": size, "offset": offset,
+              "next_offset": end, "eof": end >= size}
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        # A chunk can end partway through a character: give the whole ones.
+        if error.start >= len(data) - 3 and end < size and error.reason == "unexpected end of data":
+            text = data[:error.start].decode("utf-8")
+            result.update(next_offset=offset + error.start, eof=False)
+        else:
+            text = None
+    if text is not None and "\0" not in text:
+        result["text"] = text
+    else:
+        result.update(data_b64=base64.b64encode(data).decode(), next_offset=end, eof=end >= size)
+    return ok(result)
+
+
+def files_add(path: str, text: str | None, data_b64: str | None, notify) -> dict:
+    import base64
+    import binascii
+    import secrets
+    if (text is None) == (data_b64 is None):
+        raise ValueError("give either text or data_b64")
+    if text is not None:
+        data = text.encode()
+    else:
+        try:
+            data = base64.b64decode(data_b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("data_b64 isn't valid base64")
+    if len(data) > ADD_MAX:
+        raise ValueError("a file can be at most 1 MiB")
+    parts = folder_parts(path)
+    if not parts:
+        raise ValueError("give the new file a name")
+    # Make the folders it goes in, one at a time, checking each as we go.
+    for depth in range(1, len(parts)):
+        here = folder_path("/".join(parts[:depth]))
+        if not here.exists():
+            here.mkdir(mode=0o700)
+        folder_path("/".join(parts[:depth]), want="dir")
+    folder = folder_path("/".join(parts[:-1]), want="dir") if len(parts) > 1 else folder_path("")
+    stem, dot, extension = parts[-1].rpartition(".")
+    if not stem:
+        stem, dot, extension = parts[-1], "", ""
+    # Written under a hidden name, then linked into place: the link fails if
+    # the name is taken, so nothing is ever replaced or seen half written.
+    partial = folder / f".muse-{secrets.token_hex(6)}.partial"
+    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for number in range(1, 1000):
+            name = parts[-1] if number == 1 else f"{stem} ({number}){dot}{extension}"
+            try:
+                os.link(partial, folder / name, follow_symlinks=False)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ValueError("too many files with that name already")
+    finally:
+        partial.unlink(missing_ok=True)
+    added = "/".join(parts[:-1] + [name])
+    try:
+        notify("Muse added a file", f"{added} in your Muse folder")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ok({"path": added, "size": len(data)})
+
+
+def show_notification(title: str, text: str) -> None:
+    subprocess.run(["notify-send", "--app-name=Muse", "--", title, text], check=True, timeout=10)
+
+
+# -- The SDK ----------------------------------------------------------------
+
+def sdk_ready() -> bool:
+    return (VENV / "bin" / "python").exists()
+
+
+def in_venv() -> None:
+    """Re-run this script with the virtualenv's Python, where the SDK is."""
+    if Path(sys.prefix).resolve() == VENV.resolve():
+        return
+    if not sdk_ready():
+        sys.exit("The Muse SDK isn't set up yet. Run: scripts/muse-gadget setup")
+    os.execv(str(VENV / "bin" / "python"), [str(VENV / "bin" / "python"), __file__, *sys.argv[1:]])
+
+
+def cmd_setup(args) -> int:
+    DATA.mkdir(parents=True, exist_ok=True)
+    if not (SDK / ".git").exists():
+        print(f"Fetching muse-gadget-sdk {SDK_COMMIT[:7]} from {SDK_REPO}")
+        subprocess.run(["git", "init", "--quiet", str(SDK)], check=True)
+        subprocess.run(["git", "-C", str(SDK), "remote", "add", "origin", SDK_REPO], check=True)
+    subprocess.run(["git", "-C", str(SDK), "fetch", "--quiet", "--depth", "1", "origin", SDK_COMMIT], check=True)
+    subprocess.run(["git", "-C", str(SDK), "checkout", "--quiet", "--detach", SDK_COMMIT], check=True)
+    if not sdk_ready():
+        # System packages provide cryptography; pip adds websockets.
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(VENV)], check=True)
+    # The voice extra adds sounddevice, for calls.
+    subprocess.run([str(VENV / "bin" / "pip"), "install", "--quiet", "--upgrade", str(SDK / "linux") + "[voice]"], check=True)
+    UNIT.parent.mkdir(parents=True, exist_ok=True)
+    UNIT.write_text(f"""[Unit]
+Description=Alvarium Muse gadget (lets Muse reach this desktop)
+After=graphical-session.target network-online.target
+
+[Service]
+ExecStart={VENV / 'bin' / 'python'} {Path(__file__).resolve()} run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
+""")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    print(f"Set up. Next: scripts/muse-gadget token, then scripts/muse-gadget pair.")
+    return 0
+
+
+def cmd_token(args) -> int:
+    if args.clipboard:
+        token = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=5).stdout.strip()
+        forget_copy(token)
+    else:
+        print("Paste the SDK token from gadgets.muse.ai, then press Enter:", file=sys.stderr)
+        token = sys.stdin.readline().strip()
+    from musegadget import config
+    os.environ[config.SDK_TOKEN_ENV] = token
+    try:
+        config.sdk_token()
+    except ValueError as error:
+        print(f"That isn't an SDK token: {error}", file=sys.stderr)
+        return 1
+    finally:
+        del os.environ[config.SDK_TOKEN_ENV]
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = STATE / config.SDK_TOKEN_FILE
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as file:
+        file.write(token + "\n")
+    print(f"Saved ({config.sdk_token_fingerprint(token)}).")
+    return 0
+
+
+def forget_copy(text: str) -> None:
+    """Clear the clipboard and drop the copy from Alvarium's clipboard history,
+    which keeps what you copy on disk."""
+    subprocess.run(["wl-copy", "--clear"], check=False, timeout=5)
+    history = ROOT / "scripts" / "clipboard-history"
+    try:
+        entries = json.loads(subprocess.run([str(history), "list"], capture_output=True, text=True, timeout=10).stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return
+    for entry in entries:
+        if (entry.get("text") or "").strip() == text:
+            subprocess.run([str(history), "delete", entry["id"]], check=False, timeout=10)
+
+
+def cmd_pair(args) -> int:
+    from musegadget.pair import BluetoothUnavailable, PairOutcome, pair
+
+    def opened(window) -> None:
+        if not window.has_sdk_token:
+            print("No SDK token yet: run scripts/muse-gadget token first.", file=sys.stderr)
+        print(f"Pairing is open for {window.timeout_s // 60} minutes. In the Muse app, open Settings > Devices, "
+              f"turn on Allow community devices, add a device and choose {window.ble_name}.", flush=True)
+        print("Muse will be able to read your notifications, control media, lock the screen and show messages here; "
+              "nothing else.", flush=True)
+
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        result = pair(on_open=opened, force=args.force, timeout_s=args.timeout)
+    except BluetoothUnavailable as error:
+        print(error, file=sys.stderr)
+        return 1
+    if result.outcome is PairOutcome.PAIRED:
+        print("Paired. Start it with: systemctl --user enable --now alvarium-muse")
+        return 0
+    print({
+        PairOutcome.ALREADY_PAIRED: "Already paired. Run scripts/muse-gadget unpair first, or pass --force.",
+        PairOutcome.INVALID_SDK_TOKEN: f"Can't pair: {result.sdk_token_problem}.",
+        PairOutcome.WINDOW_CLOSED: "Pairing closed without a device.",
+    }[result.outcome], file=sys.stderr)
+    return 1
+
+
+HISTORY_PAGE = 25      # events per history request: replies are limited to 1 MiB
+HISTORY_PAGES = 8      # requests per history read at most
+HISTORY_MAX = 100      # messages per history read at most
+
+
+def chat_message(event: dict) -> dict | None:
+    """A chat row as Alvarium shows it: who, what, when, and Muse's kind of
+    message ("message", or e.g. "scheduled_delivery" for one it sent
+    unprompted). Only these fields: a row's metadata also holds where your
+    phone was, which never leaves here. Takes history rows and subscribed
+    chat events alike."""
+    if not isinstance(event, dict):
+        return None
+    name = event.get("event_name") or event.get("event")
+    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    if name not in ("message.user", "message.assistant"):
+        return None
+    if payload.get("status") not in (None, "completed"):
+        return None
+    text = payload.get("content") or payload.get("display_text") or event.get("display_text") or ""
+    resources = event.get("resources") or payload.get("resources") or []
+    if not isinstance(text, str) or (not text.strip() and not resources):
+        return None
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    seq = event.get("seq") if isinstance(event.get("seq"), int) else payload.get("seq")
+    return {"seq": seq if isinstance(seq, int) else 0,
+            "role": "user" if name == "message.user" else "assistant",
+            "text": text,
+            "at": event.get("occurred_at_ms") or payload.get("occurred_at_ms") or 0,
+            "kind": metadata.get("message_kind") or "message",
+            "voice": str(payload.get("source") or "").startswith("runtime.voice"),
+            "attachments": len(resources) if isinstance(resources, list) else 0,
+            "session": payload.get("session_id") or event.get("session_id") or ""}
+
+
+def make_service(**kwargs):
+    from dataclasses import dataclass
+    from musegadget import __version__
+    from musegadget.link_client import DeviceDescription
+    from musegadget.service import Service
+
+    @dataclass
+    class AlvariumService(Service):
+        def describe(self) -> DeviceDescription:
+            # Only Alvarium's commands: the SDK's system.run and file.* never
+            # reach Muse.
+            return DeviceDescription(node_id=self.identity.node_id, display_name=self.display_name,
+                                     version=__version__, commands=COMMANDS, model_id=MODEL_ID,
+                                     model_name=MODEL_NAME, guide=GUIDE)
+
+        def run_command(self, name: str, params: dict, timeout_ms: int | None = None) -> dict:
+            return handle(name, params)
+
+        async def _local_request(self, line: bytes) -> dict:
+            request = json.loads(line)
+            if isinstance(request, dict) and request.get("op") == "history":
+                return await self._history(request)
+            return await super()._local_request(line)
+
+        async def _history(self, request: dict) -> dict:
+            """{"op": "history", "limit", "before_seq", "session_id"}: the
+            newest messages of the main chat (or that side chat), oldest
+            first, read a page at a time on the gadget's own connection."""
+            from musegadget.service import _SESSION_ID_RE
+            from urllib.parse import urlencode
+            session = self._routable()
+            if session is None:
+                return {"ok": False, "error": "not connected to the Muse"}
+            limit = request.get("limit", 60)
+            before = request.get("before_seq")
+            chat = request.get("session_id")
+            if not isinstance(limit, int) or not 1 <= limit <= HISTORY_MAX:
+                return {"ok": False, "error": f"limit must be 1 to {HISTORY_MAX}"}
+            if before is not None and not isinstance(before, int):
+                return {"ok": False, "error": "before_seq must be a number"}
+            if chat is not None and not (isinstance(chat, str) and _SESSION_ID_RE.fullmatch(chat)):
+                return {"ok": False, "error": "session_id must be letters, digits and dashes"}
+            messages, more, main = [], True, ""
+            for _ in range(HISTORY_PAGES):
+                query = {"limit": HISTORY_PAGE}
+                if before is not None:
+                    query["before_seq"] = before
+                if chat:
+                    query["session_id"] = chat
+                reply = await session.request("GET", "/chat/history?" + urlencode(query), headers=session._http_headers())
+                if not reply["ok"]:
+                    return {"ok": False, "error": f"Muse refused the history (HTTP {reply['status']})"}
+                result = (reply["response"] or {}).get("result") or {}
+                events = result.get("chat_events") or []
+                page = [message for message in map(chat_message, events) if message]
+                if page and not main:
+                    main = page[-1]["session"]
+                messages = page + messages
+                more = bool(result.get("has_more")) and bool(events)
+                if not more or len(messages) >= limit:
+                    break
+                before = min(event.get("seq", 0) for event in events)
+            more = more or len(messages) > limit
+            messages = messages[-limit:]
+            for message in messages:
+                message.pop("session", None)
+            return {"ok": True, "messages": messages, "has_more": more, "session_id": chat or main}
+
+    return AlvariumService(model_id=MODEL_ID, model_name=MODEL_NAME, guide=GUIDE,
+                        display_name="Alvarium (" + socket.gethostname() + ")", **kwargs)
+
+
+def cmd_run(args) -> int:
+    import logging
+    from musegadget import config, identity, tls
+    from musegadget.executor import Account, Executor
+    from musegadget.service import run_service
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    tls.client_context()
+    try:
+        token = config.sdk_token()
+    except ValueError as error:
+        logging.warning("running without an SDK token: %s", error)
+        token = None
+    # The executor is only there because Service needs one: AlvariumService
+    # never hands it a command.
+    run_service(identity.load_or_create(), Executor(Account.current()), token, make_service=make_service)
+    return 0
+
+
+def headset_sink() -> str:
+    """The speaker of the Bluetooth headset the default microphone belongs
+    to, or "" when the microphone isn't one."""
+    try:
+        source = subprocess.run(["pactl", "get-default-source"], capture_output=True, text=True, timeout=3).stdout.strip()
+        if not source.startswith("bluez_input."):
+            return ""
+        address = source.split(".", 1)[1].split(".")[0].replace(":", "_")
+        sinks = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in sinks.splitlines():
+        fields = line.split("\t")
+        if len(fields) > 1 and fields[1].startswith("bluez_output." + address):
+            return fields[1]
+    return ""
+
+
+def use_audio_device() -> None:
+    """Send calls through PipeWire. PortAudio's callback streams crash
+    (SIGSEGV) on ALSA's default and sysdefault devices here, which go through
+    the plain ALSA plugins; its pipewire and pulse devices work.
+    ALVARIUM_CALL_DEVICE names another.
+
+    When the microphone is a Bluetooth headset, Muse is played through that
+    headset too, not the default speaker (which may be a muted monitor)."""
+    headset = headset_sink()
+    order = ["pipewire", "pulse"]
+    if headset:
+        os.environ["PULSE_SINK"] = headset
+        order = ["pulse", "pipewire"]
+    import sounddevice
+    names = [device["name"] for device in sounddevice.query_devices()]
+    wanted = os.environ.get("ALVARIUM_CALL_DEVICE")
+    for name in ([wanted] if wanted else []) + order:
+        if name in names:
+            sounddevice.default.device = (name, name)
+            return
+
+
+AVATAR = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "alvarium" / "muse-avatar"
+AVATAR_PREFIX = "/api/gadget/identity/avatar?"
+AVATAR_PIECE = 256 * 1024
+AVATAR_LIMIT = 24 * 1024 * 1024
+
+
+def paired_device():
+    """(pairing, node id), or a reason there is none."""
+    from musegadget import config, identity
+    state, pairing = config.pairing_state()
+    if state not in (config.VALID, config.INVALID) or not pairing or not pairing.get("access_token"):
+        return None, "Not paired with Muse; run scripts/muse-gadget pair"
+    node_id = identity.load_or_create().paired_node_id(pairing)
+    if node_id is None:
+        return None, "The pairing is for another device id; run scripts/muse-gadget pair --force"
+    return (pairing, node_id), ""
+
+
+def quiet_logs() -> None:
+    import logging
+    # Its debug logs would carry the Authorization header.
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+
+
+class link_session:
+    """A short-lived session with your Muse, not registered as a device, for
+    a call or a read of its identity:  async with link_session(...) as session."""
+
+    def __init__(self, pairing: dict, node_id: str, name: str) -> None:
+        self.pairing, self.node_id, self.name = pairing, node_id, name
+
+    async def __aenter__(self):
+        from musegadget import config, muse_api, server_hosts, tls, __version__
+        from musegadget.link_client import DeviceDescription, LinkSession
+        from musegadget.service import select_vm
+        tls.client_context()
+        pairing = self.pairing
+        vms, status = await asyncio.wait_for(asyncio.to_thread(
+            muse_api.fetch_vms_with_status, pairing["access_token"], muse_api.api_root(pairing.get("api_url_v2", ""))),
+            muse_api.FETCH_TIMEOUT_S)
+        if status != 200 or not vms:
+            raise ConnectionError("couldn't find your Muse")
+        vm = select_vm(vms, pairing.get("preferred_vm_id"))
+        owner = config.pairing_owner(pairing)
+        self.session = LinkSession(
+            noise_host=server_hosts.noise_host(pairing.get("noise_host")),
+            vm_id=muse_api.vm_session_id(vm), vm_auth_token=vm["vm_auth_token"], app_id="hatch-web", register_device=False,
+            device=DeviceDescription(self.node_id, self.name, __version__, {}),
+            run_command=lambda *unused: {"ok": False, "error": "unsupported command"},
+            owner_guard=lambda: config.pairing_is(owner))
+        self.stop = asyncio.Event()
+        self.connection = asyncio.create_task(self.session.run(self.stop))
+        return self.session
+
+    async def __aexit__(self, *exc) -> None:
+        self.stop.set()
+        try:
+            await asyncio.wait_for(self.connection, 3)
+        except BaseException:
+            self.connection.cancel()
+            await asyncio.gather(self.connection, return_exceptions=True)
+
+
+async def gadget_file(session, path: str) -> bytes:
+    """One file the Gadget API hands out, in Range pieces as the SDK's
+    gadgets fetch them. A 202 means Muse is still making that copy."""
+    from musegadget.link_client import _Request
+    from musegadget.noise import Header
+    data = bytearray()
+    waits = 0
+    while True:
+        request = _Request(asyncio.get_running_loop().create_future())
+        ids = []
+
+        def encrypt():
+            encrypted = session._transport.encrypt_http_request(
+                "GET", path, b"", service="gadget",
+                headers=session._http_headers([Header("Range", f"bytes={len(data)}-{len(data) + AVATAR_PIECE - 1}")]))
+            ids.append(encrypted.stream_id)
+            session._requests[encrypted.stream_id] = request
+            return encrypted
+        try:
+            await session._send_encrypted(encrypt)
+            status, body = await asyncio.wait_for(request.done, 30)
+        finally:
+            for stream_id in ids:
+                session._requests.pop(stream_id, None)
+        if status == 202 and waits < 15:
+            waits += 1
+            await asyncio.sleep(2)
+            continue
+        if status == 416 and data:
+            break
+        if status not in (200, 206):
+            raise ConnectionError(f"HTTP {status}")
+        data += body
+        if status == 200 or len(body) < AVATAR_PIECE:
+            break
+        if len(data) > AVATAR_LIMIT:
+            raise ValueError("avatar file too large")
+    return bytes(data)
+
+
+def face_crop(video: Path, crop: dict, out: Path) -> bool:
+    """A square still of the face from Muse's call video, where its
+    display crop puts it."""
+    try:
+        size = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                               "-of", "csv=p=0", str(video)], capture_output=True, text=True, timeout=20).stdout.strip()
+        width, height = (int(part) for part in size.split(",")[:2])
+        side = int(min(width, height) * min(1.0, float(crop.get("size", 1.0))))
+        left = int(min(max(0, float(crop.get("x", 0.5)) * width - side / 2), width - side))
+        top = int(min(max(0, float(crop.get("y", 0.5)) * height - side / 2), height - side))
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-frames:v", "1",
+                        "-vf", f"crop={side}:{side}:{left}:{top},scale=512:512", "-q:v", "3", str(out)],
+                       check=True, capture_output=True, timeout=30)
+        return out.exists()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+PROFILE = DATA / "profile.jpg"
+
+
+def tell_shell_profile() -> None:
+    try:
+        subprocess.run(["quickshell", "ipc", "-p", str(SHELL), "call", "muse-avatar", "reloadProfile"],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cmd_profile(args) -> int:
+    """Your own photo for your Muse in Alvarium (the call screen, the call bar,
+    the assistant's headers), in place of the face Muse's identity gives:
+    a 768 px square from the middle of the image, kept in
+    ~/.local/share/alvarium/muse/profile.jpg. --clear goes back to Muse's own."""
+    if args.clear:
+        PROFILE.unlink(missing_ok=True)
+        print("Back to Muse's own face.")
+        tell_shell_profile()
+        return 0
+    if not args.image or not Path(args.image).is_file():
+        print("Give an image: muse-gadget profile <image>", file=sys.stderr)
+        return 2
+    PROFILE.parent.mkdir(parents=True, exist_ok=True)
+    staging = PROFILE.with_suffix(".new.jpg")
+    result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(args.image), "-frames:v", "1",
+                             "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=768:768", "-q:v", "2", str(staging)])
+    if result.returncode != 0 or not staging.exists():
+        print("Couldn't read that image.", file=sys.stderr)
+        return 1
+    staging.replace(PROFILE)
+    print(f"Saved {PROFILE}")
+    tell_shell_profile()
+    return 0
+
+
+def cmd_avatar(args) -> int:
+    """Saves your Muse's look to ~/.cache/alvarium/muse-avatar for the shell:
+    its photo, a face crop, the call idle video and its connecting and
+    working clips, light and dark, with avatar.json describing them. Only
+    downloads again when Muse says its identity changed (or --force).
+    Prints {"ok": true, "changed": bool, "name": ...}."""
+    import shutil
+    quiet_logs()
+    device, reason = paired_device()
+    if not device:
+        print(json.dumps({"ok": False, "error": reason}))
+        return 1
+    manifest_path = AVATAR / "avatar.json"
+    try:
+        old = json.loads(manifest_path.read_text())
+    except (OSError, ValueError):
+        old = {}
+
+    async def fetch() -> dict:
+        async with link_session(*device, "Alvarium avatar") as session:
+            await session.wait_transport_ready(20)
+            reply = await session.request("GET", "/api/gadget/identity", headers=session._http_headers(), service="gadget")
+            if not reply["ok"] or not isinstance(reply["response"], dict):
+                raise ConnectionError(f"identity HTTP {reply['status']}")
+            result = reply["response"].get("result") or {}
+            avatar = result.get("avatar") or {}
+            files_there = all((AVATAR / name).exists() for name in old.get("files", []))
+            if not args.force and old.get("updated_ms") == result.get("updated_ms") and old.get("files") and files_there:
+                return {"ok": True, "changed": False, "name": old.get("name", "")}
+
+            def url(value):
+                return value if isinstance(value, str) and value.startswith(AVATAR_PREFIX) and len(value) < 1024 else None
+            renditions = avatar.get("still_renditions") or {}
+            still = "&size=512&format=jpeg" if 512 in renditions.get("sizes", []) and "jpeg" in renditions.get("formats", []) else ""
+            wanted = {}
+            for scheme in ("light", "dark"):
+                if url((avatar.get("image") or {}).get(scheme)):
+                    wanted[f"photo-{scheme}.jpg"] = avatar["image"][scheme] + still
+                if url((avatar.get("call_idle_videos") or {}).get(scheme)):
+                    wanted[f"call-{scheme}.mp4"] = avatar["call_idle_videos"][scheme]
+                for clip in ("connecting", "working"):
+                    value = ((avatar.get("video_variants") or {}).get(clip) or {}).get(scheme)
+                    if url(value):
+                        wanted[f"{clip}-{scheme}.mp4"] = value
+            staging = AVATAR.with_name(AVATAR.name + ".new")
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir(parents=True)
+            for name, path in wanted.items():
+                (staging / name).write_bytes(await gadget_file(session, path))
+            crops = {}
+            for scheme in ("light", "dark"):
+                crop = (avatar.get("call_idle_videos") or {}).get(f"{scheme}_display_crop") or {"x": 0.5, "y": 0.35, "size": 1.0}
+                crops[scheme] = {key: float(crop.get(key, 0)) for key in ("x", "y", "size")}
+                if (staging / f"call-{scheme}.mp4").exists():
+                    face_crop(staging / f"call-{scheme}.mp4", crops[scheme], staging / f"face-{scheme}.jpg")
+            manifest = {
+                "name": result.get("name") or "",
+                "updated_ms": result.get("updated_ms"),
+                "color": avatar.get("chat_theme_color") or "",
+                "video_call_eligible": bool(avatar.get("video_call_eligible")),
+                "crop": crops,
+                "files": sorted(path.name for path in staging.iterdir()),
+            }
+            (staging / "avatar.json").write_text(json.dumps(manifest, indent=1))
+            retired = AVATAR.with_name(AVATAR.name + ".old")
+            shutil.rmtree(retired, ignore_errors=True)
+            if AVATAR.exists():
+                AVATAR.rename(retired)
+            staging.rename(AVATAR)
+            shutil.rmtree(retired, ignore_errors=True)
+            return {"ok": True, "changed": True, "name": manifest["name"]}
+    try:
+        print(json.dumps(asyncio.run(asyncio.wait_for(fetch(), 180))))
+        return 0
+    except Exception as error:  # noqa: BLE001 - reported to the shell
+        print(json.dumps({"ok": False, "error": f"Couldn't fetch the avatar ({type(error).__name__})"}))
+        return 1
+
+
+class FrameVideo:
+    """Muse's call video for the shell, as frames: FFmpeg decodes the call's
+    H.264 and keeps one JPEG up to date (replaced atomically) in
+    $XDG_RUNTIME_DIR/alvarium-muse-video, which the call window shows. (Qt's
+    player can't follow a live stream with no timestamps: it freezes on the
+    first frame.) The stream starts at a keyframe; the call asks Muse for one."""
+
+    def __init__(self) -> None:
+        from musegadget.voice_video import VideoStream
+        self.dir = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "alvarium-muse-video"
+        self.dir.mkdir(mode=0o700, exist_ok=True)
+        self.frame = self.dir / "frame.jpg"
+        self.frame.unlink(missing_ok=True)
+        self.decoder = subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-v", "error", "-flags", "low_delay", "-probesize", "65536", "-analyzeduration", "0",
+             "-framerate", "25", "-threads", "1", "-f", "h264", "-i", "pipe:0",
+             "-pix_fmt", "yuvj420p", "-q:v", "4", "-f", "image2", "-update", "1", "-atomic_writing", "1", str(self.frame)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.stream = VideoStream(os.dup(self.decoder.stdin.fileno()), close_fd=True)
+        self.decoder.stdin.close()
+
+    @property
+    def needs_keyframe(self) -> bool:
+        return self.stream.needs_keyframe
+
+    def write_unit(self, unit: bytes) -> None:
+        self.stream.write_unit(unit)
+
+    def close(self) -> None:
+        self.stream.close(timeout=0.5)
+        try:
+            self.decoder.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.decoder.kill()
+        self.frame.unlink(missing_ok=True)
+
+
+def cmd_call(args) -> int:
+    """A live call. Prints one JSON object per line:
+
+        {"event": "state", "state": "connecting"|"listening"|"thinking"|"speaking"}
+        {"event": "caption", "text": "..."}    what Muse is saying, so far, this reply (voice calls)
+        {"event": "video", "frames": "/run/user/…/frame.jpg"}   Muse's video, its newest frame (--video)
+        {"event": "muted", "muted": bool}
+        {"event": "ended", "reason": "..."}    the call is over
+        {"event": "error", "message": "..."}
+
+    With --wake-word it first listens on this computer for "Hey Muse",
+    sending nothing: {"event": "state", "state": "waiting"}, then
+    {"event": "woke"} and a voice call. What you said with the wake word
+    goes to Muse with the call, and a call that hears no speech in its first
+    5 s ends ("no_speech"), so a false wake doesn't stream on.
+
+    Standard input takes "mute", "unmute" and "hangup" lines. SIGTERM or
+    SIGINT hangs up cleanly. With --video it's a video call: Muse's video
+    comes down; nothing of yours but the microphone goes up.
+    """
+    import signal
+    import time
+    from musegadget.voice_audio import LiveAudio
+    from musegadget import voice_call as voice
+
+    def emit(event: str, **fields) -> None:
+        print(json.dumps({"event": event, **fields}), flush=True)
+        trace(event, fields.get("state") or fields.get("reason") or fields.get("message") or fields.get("muted", ""))
+
+    # What the last call did, for working out why one went wrong: event
+    # kinds and audio amounts, never words or credentials.
+    log_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "alvarium-muse-call.log"
+    log = open(log_path, "w", buffering=1)
+    started = time.monotonic()
+    counts = {"chunks": 0, "seconds": 0.0}
+
+    def trace(*parts) -> None:
+        log.write(f"{time.monotonic() - started:7.2f} " + " ".join(str(part) for part in parts) + "\n")
+
+    quiet_logs()
+    device, reason = paired_device()
+    if not device:
+        emit("error", message=reason)
+        return 1
+    node_id = device[1]
+
+    shown = {"state": ""}
+    audio_ref = [None]
+    speaking_until = [0.0]
+    working = [False]
+    caption = [""]
+    muted = [False]
+    current = [None]
+
+    def show(name: str) -> None:
+        if shown["state"] != name:
+            shown["state"] = name
+            emit("state", state=name)
+
+    def settle() -> None:
+        """Speaking while reply audio plays, thinking while Muse works, else listening."""
+        until = speaking_until[0]
+        if args.video and current[0] is not None:
+            until = getattr(current[0], "_playing_until", 0.0)
+        if time.monotonic() < until:
+            show("speaking")
+        elif working[0]:
+            show("thinking")
+        else:
+            show("listening")
+
+    def on_event(event) -> None:
+        if isinstance(event, voice.AudioChunk):
+            seconds = len(event.pcm) / 2 / voice.SAMPLE_RATE
+            counts["chunks"] += 1
+            counts["seconds"] += seconds
+            if counts["chunks"] in (1, 10) or counts["chunks"] % 50 == 0:
+                peak = max(abs(v) for v in memoryview(event.pcm).cast("h")) if len(event.pcm) >= 2 else 0
+                trace("audio", counts["chunks"], f"{counts['seconds']:.1f}s", "peak", peak, "queued", audio_ref[0].queued_bytes if audio_ref[0] else "?")
+            speaking_until[0] = max(speaking_until[0], time.monotonic()) + seconds
+        elif not isinstance(event, voice.TranscriptDelta):
+            trace(type(event).__name__, getattr(event, "working", ""))
+        if isinstance(event, voice.Working):
+            working[0] = event.working
+        elif isinstance(event, voice.ResponseStarted):
+            caption[0] = ""
+        elif isinstance(event, voice.TranscriptDelta):
+            caption[0] += event.text
+            emit("caption", text=caption[0])
+        elif isinstance(event, voice.TranscriptDone):
+            caption[0] = event.text
+            emit("caption", text=caption[0])
+        elif isinstance(event, voice.PlaybackFlushed):
+            speaking_until[0] = 0.0
+        settle()
+
+    class Microphone:
+        """The microphone, or silence of the same length while muted. Over a
+        wake word listener it shows the listener's backlog, so the call
+        catches up on what was said while it connected."""
+        def __init__(self, source):
+            self.source = source
+
+        async def __aiter__(self):
+            async for pcm in self.source.frames():
+                yield bytes(len(pcm)) if muted[0] else pcm
+
+    class QueuedMicrophone(Microphone):
+        @property
+        def backlog_bytes(self) -> int:
+            return self.source.backlog_bytes
+
+    async def control() -> None:
+        """mute / unmute / hangup lines on standard input."""
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        try:
+            await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        except (OSError, ValueError):
+            return
+        while line := await reader.readline():
+            word = line.decode(errors="replace").strip()
+            if word in ("mute", "unmute"):
+                muted[0] = word == "mute"
+                emit("muted", muted=muted[0])
+            elif word == "hangup":
+                main_task[0].cancel()
+                return
+
+    main_task = [None]
+
+    async def call(audio, source, preroll: int | None = None) -> str:
+        async with link_session(*device, "Alvarium voice") as session:
+            await session.wait_transport_ready(voice.TRANSPORT_READY_TIMEOUT_S)
+            video = None
+            if args.video:
+                from musegadget.video_call import VideoCall
+                video = FrameVideo()
+                emit("video", frames=str(video.frame))
+                active = VideoCall(session, device_id=node_id, video_output=video, half_duplex=not args.full_duplex,
+                                   mic_threshold=args.mic_threshold, idle_timeout=args.idle_timeout,
+                                   overall_timeout=args.overall_timeout)
+            else:
+                guard = {} if preroll is None else {"speech_timeout": WAKE_SPEECH_TIMEOUT, "speech_after_bytes": preroll}
+                active = voice.VoiceCall(session, device_id=node_id, half_duplex=not args.full_duplex,
+                                         mic_threshold=args.mic_threshold, idle_timeout=args.idle_timeout,
+                                         overall_timeout=args.overall_timeout, on_event=on_event, **guard)
+            current[0] = active
+
+            async def tick() -> None:
+                if not args.video:
+                    await active.ready.wait()
+                while True:
+                    settle()
+                    await asyncio.sleep(0.1)
+            ticker = asyncio.create_task(tick())
+            try:
+                return await active.run((QueuedMicrophone if preroll is not None else Microphone)(source), audio, realtime_input=True) or "ended"
+            finally:
+                ticker.cancel()
+                if video is not None:
+                    trace("video", getattr(active, "summary", lambda: {})())
+                    video.close()
+
+    async def main(audio) -> str:
+        main_task[0] = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, main_task[0].cancel)
+        # One reader of standard input for the whole run.
+        controls = asyncio.create_task(control())
+        if detector is None:
+            try:
+                return await call(audio, audio)
+            finally:
+                controls.cancel()
+        from musegadget.wakeword_input import WakeWordInput
+        listener = WakeWordInput(audio.frames(), detector, realtime=True)
+        try:
+            if not await listener.wait():
+                return "stopped listening"
+            trace("woke", "preroll", listener.preroll_bytes)
+            emit("woke")
+            show("connecting")
+            return await call(audio, listener, listener.preroll_bytes)
+        finally:
+            controls.cancel()
+            await listener.aclose()
+
+    detector = None
+    if args.wake_word:
+        import warnings
+        from musegadget.wakeword import WakeWordDetector, WakeWordUnavailableError
+        warnings.simplefilter("ignore")
+        library = SDK / "linux" / "wakeword" / "build" / "libmuse_wakeword.so"
+        if library.is_file():
+            os.environ.setdefault("MUSE_WAKEWORD_LIBRARY", str(library))
+        try:
+            detector = WakeWordDetector(sensitivity=args.wake_sensitivity)
+        except WakeWordUnavailableError:
+            emit("error", message="Hey Muse isn't set up. Run: scripts/muse-gadget wake-setup")
+            return 1
+    first = "waiting" if detector else "connecting"
+    emit("state", state=first)
+    shown["state"] = first
+    audio = None
+    try:
+        use_audio_device()
+        trace("device", __import__("sounddevice").default.device, "sink", os.environ.get("PULSE_SINK", "default"), "video" if args.video else "voice")
+        audio = LiveAudio()
+        audio_ref[0] = audio
+        trace("latency out", audio.output_latency, "in", audio.input_latency)
+        reason = asyncio.run(main(audio))
+        emit("ended", reason=str(reason))
+        return 0
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        emit("ended", reason="hung up")
+        return 0
+    except Exception as error:  # noqa: BLE001 - reported to the shell
+        # Library errors can echo credentials, so only the kind is shown.
+        emit("error", message=f"The call failed ({type(error).__name__})"
+             + (": " + str(error) if isinstance(error, ConnectionError) and "Muse" in str(error) else ""))
+        trace("error", type(error).__name__)
+        return 1
+    finally:
+        if detector is not None:
+            detector.close()
+        if audio is not None:
+            try:
+                audio.close()
+            except Exception:
+                pass
+
+
+def cmd_wake_setup(args) -> int:
+    """Build the SDK's Hey Muse detector (libmuse_wakeword.so) into the SDK
+    checkout, where `call --wake-word` finds it. Downloads three pinned,
+    checksum-verified archives from Espressif's component registry; needs a
+    C/C++ compiler, unzip and curl. Nothing listens until Alvarium turns it on."""
+    built = subprocess.run(["bash", str(SDK / "linux" / "wakeword" / "build.sh")])
+    if built.returncode:
+        return built.returncode
+    os.environ["MUSE_WAKEWORD_LIBRARY"] = str(SDK / "linux" / "wakeword" / "build" / "libmuse_wakeword.so")
+    return subprocess.run([sys.executable, "-m", "musegadget.wakeword_check"]).returncode
+
+
+def local_request(request: dict, timeout: float = 10) -> dict:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(timeout)
+        client.connect(str(socket_path()))
+        client.sendall(json.dumps(request).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data or b"{}")
+
+
+def cmd_history(args) -> int:
+    """Your Muse chat's newest messages, as JSON: {"ok", "messages": [{seq,
+    role, text, at, kind, voice, attachments}], "has_more", "session_id"}."""
+    request = {"op": "history", "limit": args.limit}
+    if args.before is not None:
+        request["before_seq"] = args.before
+    if args.chat:
+        request["session_id"] = args.chat
+    try:
+        answer = local_request(request, timeout=30)
+    except OSError:
+        answer = {"ok": False, "error": "the Alvarium Muse gadget isn't running (systemctl --user start alvarium-muse)"}
+    print(json.dumps(answer))
+    return 0 if answer.get("ok") else 1
+
+
+def cmd_watch(args) -> int:
+    """New messages in your main Muse chat as they arrive, one JSON object a
+    line: {"event": "ready"}, then {"event": "message", seq, role, text, at,
+    kind, voice, attachments}. Ends with {"event": "error", "message"} when
+    the connection to Muse does; run it again after a while."""
+    def emit(event: str, **fields) -> None:
+        print(json.dumps({"event": event, **fields}), flush=True)
+    try:
+        # The main chat's id, to tell its messages from side chats'.
+        known = local_request({"op": "history", "limit": 1}, timeout=30)
+        if not known.get("ok"):
+            emit("error", message=known.get("error") or "no history")
+            return 1
+        main = known.get("session_id") or ""
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(socket_path()))
+            client.sendall(json.dumps({"op": "subscribe_chat"}).encode() + b"\n")
+            for line in client.makefile("rb"):
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "ready":
+                    emit("ready")
+                elif record.get("type") == "error":
+                    emit("error", message=str(record.get("error") or "the chat stream ended"))
+                    return 1
+                elif record.get("type") == "chat_event":
+                    message = chat_message(record.get("event"))
+                    if message and (not main or message.pop("session") in ("", main)):
+                        emit("message", **message)
+    except OSError:
+        emit("error", message="the Alvarium Muse gadget isn't running")
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    emit("error", message="the chat stream ended")
+    return 1
+
+
+def cmd_status(args) -> int:
+    print("SDK:", f"{SDK_COMMIT[:7]} in {VENV}" if sdk_ready() else "not set up (scripts/muse-gadget setup)")
+    from musegadget import config
+    token = None
+    try:
+        token = config.sdk_token()
+    except ValueError:
+        pass
+    print("Token:", "saved" if token else "none (scripts/muse-gadget token)")
+    print("Paired:", "yes" if (STATE / config.PAIRING_FILE).exists() else "no (scripts/muse-gadget pair)")
+    try:
+        answer = local_request({"op": "muse_name"}, timeout=3)
+        print("Connected:", ("yes, to " + (answer.get("muse_name") or "Muse")) if answer.get("ok") else "no (" + answer.get("error", "?") + ")")
+    except OSError:
+        print("Connected: no (systemctl --user start alvarium-muse)")
+    return 0
+
+
+def cmd_unpair(args) -> int:
+    os.execv(str(VENV / "bin" / "musegadget"), [str(VENV / "bin" / "musegadget"), "unpair"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("setup")
+    token = commands.add_parser("token")
+    token.add_argument("--clipboard", action="store_true", help="read the token you copied, instead of stdin")
+    pairing = commands.add_parser("pair")
+    pairing.add_argument("--force", action="store_true")
+    pairing.add_argument("--timeout", type=int, default=600)
+    commands.add_parser("run")
+    calling = commands.add_parser("call")
+    calling.add_argument("--full-duplex", action="store_true", help="keep the microphone open while Muse speaks (headphones)")
+    calling.add_argument("--mic-threshold", type=int, default=0, help="ignore microphone input quieter than this (0-32767)")
+    calling.add_argument("--idle-timeout", type=float, default=45, help="hang up after this many quiet seconds")
+    calling.add_argument("--overall-timeout", type=float, default=900, help="hang up after this many seconds")
+    calling.add_argument("--video", action="store_true", help="a video call: Muse's video, as a frame the shell shows")
+    calling.add_argument("--wake-word", action="store_true", help="wait, listening only on this computer, for \"Hey Muse\"")
+    calling.add_argument("--wake-sensitivity", choices=("low", "default", "high"), default="default",
+                         help="false wakes about 0.3, 0.4 or 1.4 times an hour")
+    avatar = commands.add_parser("avatar")
+    avatar.add_argument("--force", action="store_true", help="download even if Muse's look hasn't changed")
+    commands.add_parser("wake-setup", help="build the Hey Muse detector")
+    profile = commands.add_parser("profile")
+    profile.add_argument("image", nargs="?", help="a photo of your Muse")
+    profile.add_argument("--clear", action="store_true", help="use Muse's own face again")
+    history = commands.add_parser("history", help="your Muse chat's newest messages, as JSON")
+    history.add_argument("--limit", type=int, default=60)
+    history.add_argument("--before", type=int, help="only messages before this seq")
+    history.add_argument("--chat", help="a side chat's session id, instead of the main chat")
+    commands.add_parser("watch", help="new messages in your main Muse chat, as they arrive")
+    commands.add_parser("status")
+    commands.add_parser("unpair")
+    args = parser.parse_args()
+    environment()
+    if args.command != "setup":
+        in_venv()
+    return {"setup": cmd_setup, "token": cmd_token, "pair": cmd_pair, "run": cmd_run,
+            "status": cmd_status, "unpair": cmd_unpair, "call": cmd_call, "avatar": cmd_avatar, "profile": cmd_profile,
+            "wake-setup": cmd_wake_setup, "history": cmd_history, "watch": cmd_watch}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

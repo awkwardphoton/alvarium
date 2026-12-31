@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Read/set hardware brightness using a system backlight or DDC/CI."""
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+def run(command):
+    return subprocess.run(command, capture_output=True, text=True, check=True, timeout=20).stdout
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['status', 'set'])
+    parser.add_argument('value', nargs='?', type=int)
+    parser.add_argument('--bus', default='', help='Previously detected DDC bus')
+    parser.add_argument('--maximum', type=int, default=100, help='Previously detected DDC brightness maximum')
+    parser.add_argument('--display', default='1', help='DDC display number')
+    args = parser.parse_args()
+    bus = args.bus
+    try:
+        backlights = sorted(Path('/sys/class/backlight').glob('*'))
+        if backlights and shutil.which('brightnessctl'):
+            device = backlights[0]
+            maximum = int((device / 'max_brightness').read_text())
+            if args.action == 'set':
+                run(['brightnessctl', '--device', device.name, 'set', f'{max(1, min(100, args.value))}%'])
+            current = int((device / 'brightness').read_text())
+        elif shutil.which('ddcutil'):
+            if not bus:
+                detection = run(['ddcutil', 'detect', '--brief'])
+                for block in re.split(r'(?m)(?=^Display )', detection):
+                    if re.match(r'Display\s+' + re.escape(args.display) + r'\b', block):
+                        match = re.search(r'/dev/i2c-(\d+)', block)
+                        if match:
+                            bus = match.group(1)
+                            break
+            selector = ['--bus', bus] if bus else ['--display', args.display]
+            if args.action == 'set':
+                maximum = args.maximum
+                if maximum <= 0:
+                    raise ValueError('Invalid brightness range.')
+                current = round(maximum * max(1, min(100, args.value)) / 100)
+                run(['ddcutil', *selector, 'setvcp', '10', str(current), '--noverify'])
+            else:
+                output = run(['ddcutil', *selector, 'getvcp', '10', '--brief'])
+                match = re.search(r'VCP\s+10\s+C\s+(\d+)\s+(\d+)', output, re.I)
+                if not match:
+                    raise ValueError('This monitor does not expose brightness through DDC/CI.')
+                current, maximum = map(int, match.groups())
+        else:
+            raise ValueError('Install ddcutil and enable DDC/CI on your monitor.')
+        if maximum <= 0:
+            raise ValueError('Invalid brightness range.')
+        print(json.dumps({'available': True, 'value': round(current * 100 / maximum), 'maximum': maximum, 'bus': bus, 'error': ''}))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        message = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+        print(json.dumps({'available': False, 'value': 0, 'error': message or 'Brightness control unavailable.'}))
+
+
+if __name__ == '__main__':
+    main()

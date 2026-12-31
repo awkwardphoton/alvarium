@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512">
+<defs><clipPath id="disc"><circle cx="50" cy="50" r="50"/></clipPath><filter id="grain" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency="1.6" numOctaves="2" seed="7" stitchTiles="stitch"/><feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0.22 0"/></filter></defs>
+<g clip-path="url(#disc)">
+<rect width="100" height="100" fill="#c7b8f5"/>
+<g transform="translate(34 40) rotate(-120) scale(0.36 0.36) translate(-50 -50)"><path fill="#ff7a1a" d="M 50 33 C 36 17 29 4 16 14 C 2 24 4 38 14 51 L 50 92 L 86 51 C 96 38 98 24 84 14 C 71 4 64 17 50 33 Z"/></g>
+<g transform="translate(66 40) rotate(120) scale(0.36 0.36) translate(-50 -50)"><path fill="#ff7a1a" d="M 50 33 C 36 17 29 4 16 14 C 2 24 4 38 14 51 L 50 92 L 86 51 C 96 38 98 24 84 14 C 71 4 64 17 50 33 Z"/></g>
+<g transform="translate(39 63) rotate(-55) scale(0.24 0.24) translate(-50 -50)"><path fill="#ffa24d" d="M 50 33 C 36 17 29 4 16 14 C 2 24 4 38 14 51 L 50 92 L 86 51 C 96 38 98 24 84 14 C 71 4 64 17 50 33 Z"/></g>
+<g transform="translate(61 63) rotate(55) scale(0.24 0.24) translate(-50 -50)"><path fill="#ffa24d" d="M 50 33 C 36 17 29 4 16 14 C 2 24 4 38 14 51 L 50 92 L 86 51 C 96 38 98 24 84 14 C 71 4 64 17 50 33 Z"/></g>
+<g transform="translate(50 52) rotate(0) scale(0.10200000000000001 0.34) translate(-50 -50)"><path fill="#3b2a1e" d="M 59.746208 8.381520 L 59.746208 8.381520 C 76.579796 10.112480 89.887520 23.420204 91.618480 40.253792 L 92.000000 43.964072 L 92.000000 43.964072 C 91.946291 53.685354 88.060701 62.993191 81.186611 69.867281 L 69.867281 81.186611 C 62.993191 88.060701 53.685354 91.946291 43.964072 92.000000 L 43.964072 92.000000 L 40.253792 91.618480 C 23.420204 89.887520 10.112480 76.579796 8.381520 59.746208 L 8.000000 56.035928 L 8.000000 56.035928 C 8.053709 46.314646 11.939299 37.006809 18.813389 30.132719 L 30.132719 18.813389 C 37.006809 11.939299 46.314646 8.053709 56.035928 8.000000 L 56.035928 8.000000 Z"/></g>
+<path d="M 49 32 Q 45 22 40 20 M 51 32 Q 55 22 60 20" stroke="#3b2a1e" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+<rect width="100" height="100" filter="url(#grain)"/>
+</g>
+</svg>

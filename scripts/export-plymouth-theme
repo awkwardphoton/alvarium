@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Build the Alvarium Plymouth boot splash without touching system configuration.
+
+Stage 1 of the Alvarium boot: the loading-indicator shape morph, looping until the
+system is up, then rounding into the dot the greeter's boot intro starts from.
+Plymouth's script module only moves, rotates and scales images, so every morph
+step is pre-rendered; rotation is applied at boot. Shapes come from
+assets/shapes/ShapeGeometry.qml, timing from the Motion tokens and colours from
+the cached dark palette (shared with the greeter's Palette.js).
+"""
+import argparse
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / 'scripts'))
+from login_theme_data import collect  # noqa: E402
+
+FPS = 50  # Plymouth calls the script's refresh function at 50 Hz.
+CANVAS = 320  # Frames are drawn large and scaled once per screen at boot.
+PEAK_SCALE = 1.1  # LoadingIndicator's pulse; the shape fits the canvas at its peak.
+# Shared with modules/login/BootIntro.qml: sizes as fractions of screen height.
+SHAPE_HEIGHT = 0.14
+DOT_HEIGHT = 0.03
+# The same order as components/LoadingIndicator.qml.
+SHAPES = ['9-sided-cookie', 'pentagon', 'pill', 'sunny', '4-sided-cookie', 'oval', 'soft-burst']
+
+
+def design_tokens():
+    text = (root / 'DesignTokens.js').read_text()
+    return json.loads(text[text.index('{'):text.rindex('}') + 1])
+
+
+def outlines():
+    text = (root / 'assets' / 'shapes' / 'ShapeGeometry.qml').read_text()
+    return json.loads(re.search(r'property var outlines:\s*(\{.*?\})\s*\n', text, re.S).group(1))
+
+
+def fitted(points):
+    """Scale an outline to touch the unit circle, as LoadingIndicator.outline() does."""
+    extent = max(math.hypot(x, y) for x, y in points)
+    return [(x / extent, y / extent) for x, y in points]
+
+
+def aligned(source, target):
+    """Rotate the target's point order to the nearest match (LoadingIndicator.alignedOutline)."""
+    best, best_distance = 0, math.inf
+    for offset in range(len(target)):
+        distance = 0.0
+        for i, (sx, sy) in enumerate(source):
+            tx, ty = target[(i + offset) % len(target)]
+            distance += (sx - tx) ** 2 + (sy - ty) ** 2
+            if distance >= best_distance:
+                break
+        if distance < best_distance:
+            best, best_distance = offset, distance
+    return [target[(i + best) % len(target)] for i in range(len(target))]
+
+
+def to_circle(points, amount):
+    # Each vertex moves to the circle at its own angle, so the shape never twists (PasswordShapeDot).
+    out = []
+    for x, y in points:
+        a = math.atan2(y, x)
+        out.append((x + (math.cos(a) - x) * amount, y + (math.sin(a) - y) * amount))
+    return out
+
+
+def spring_response(t, damping, stiffness):
+    if t <= 0:
+        return 0.0
+    w = math.sqrt(stiffness)
+    if damping >= 1:
+        return 1 - math.exp(-w * t) * (1 + w * t)
+    wd = w * math.sqrt(1 - damping * damping)
+    return 1 - math.exp(-damping * w * t) * (math.cos(wd * t) + damping * w / wd * math.sin(wd * t))
+
+
+def polygon_svg(points, scale, color):
+    radius = CANVAS / 2 / PEAK_SCALE * scale
+    c = CANVAS / 2
+    path = ' '.join(('M' if i == 0 else 'L') + f'{c + x * radius:.2f} {c + y * radius:.2f}' for i, (x, y) in enumerate(points))
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{CANVAS}" height="{CANVAS}">'
+            f'<path d="{path}Z" fill="{color}"/></svg>')
+
+
+def render(svg, path):
+    subprocess.run(['rsvg-convert', '-w', str(CANVAS), '-h', str(CANVAS), '-o', str(path)],
+                   input=svg.encode(), check=True)
+
+
+def sequences(motion, shapes, reduced):
+    """Frames as (name, outline, scale) plus the per-frame morph used for rotation at boot."""
+    durations = motion['durations']
+    loading = motion['loading']
+    cycle_ms = durations['durationLong4'] + durations['durationShort1']
+    cycle_frames = round(cycle_ms * FPS / 1000)
+    overshoot = math.exp(-loading['damping'] * math.pi / math.sqrt(1 - loading['damping'] ** 2))
+    end = spring_response(cycle_ms / 1000, loading['damping'], loading['stiffness'])
+    raw = [spring_response((f + 1) / FPS, loading['damping'], loading['stiffness']) / end for f in range(cycle_frames)]
+    frames = []
+    if reduced:
+        frames.append(('loop-0', shapes[SHAPES[0]], 1.0))
+        return frames, {'cycle': 1, 'raw': [0.0], 'enter': 0, 'collapse': 0}
+
+    # Enter: the first shape (LoadingIndicator starts on the last one) springs in.
+    spatial = motion['springs']['standard']['defaultSpatial']
+    enter_frames = round(durations['durationMedium3'] * FPS / 1000)
+    for f in range(enter_frames):
+        grow = spring_response((f + 1) / FPS, spatial['damping'], spatial['stiffness'])
+        frames.append((f'enter-{f}', shapes[SHAPES[-1]], max(0.0, grow)))
+
+    # One loop of every morph. Silhouettes match at the loop seam even though
+    # point order drifts, so the loop repeats without a jump.
+    current = shapes[SHAPES[-1]]
+    for c, name in enumerate(SHAPES):
+        target = aligned(current, shapes[name])
+        for f in range(cycle_frames):
+            m = min(1.0, max(0.0, raw[f]))
+            points = [(a[0] + (b[0] - a[0]) * m, a[1] + (b[1] - a[1]) * m) for a, b in zip(current, target)]
+            pulse = 1 + (PEAK_SCALE - 1) * min(1.0, max(0.0, (raw[f] - 1) / overshoot))
+            frames.append((f'loop-{c * cycle_frames + f}', points, pulse))
+        current = target
+
+    # Hand-off: from rest at the end of each cycle, round into a circle and shrink to the dot.
+    collapse_frames = round(durations['durationLong2'] * FPS / 1000)
+    dot = DOT_HEIGHT / SHAPE_HEIGHT
+    current = shapes[SHAPES[-1]]
+    for c, name in enumerate(SHAPES):
+        current = aligned(current, shapes[name])
+        for f in range(collapse_frames):
+            q = spring_response((f + 1) / FPS, spatial['damping'], spatial['stiffness'])
+            if f == collapse_frames - 1:
+                q = 1.0
+            points = to_circle(current, min(1.0, q * 1.4))
+            frames.append((f'collapse-{c}-{f}', points, 1 + (dot - 1) * min(1.0, q)))
+    return frames, {'cycle': cycle_frames, 'raw': raw, 'enter': enter_frames, 'collapse': collapse_frames}
+
+
+def rgb(hex_color):
+    return ', '.join('%.4f' % (int(hex_color[i:i + 2], 16) / 255) for i in (1, 3, 5))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('destination', type=Path)
+    parser.add_argument('--palette', type=Path, help='colours from this palette (dynamic-colors output) instead of the cached one')
+    args = parser.parse_args()
+    dest = args.destination.resolve()
+    if dest.exists():
+        parser.error('destination must not already exist')
+    if shutil.which('rsvg-convert') is None:
+        parser.error('rsvg-convert (librsvg) is required to render frames')
+
+    tokens = design_tokens()
+    data = collect(root)
+    # Boot follows a black firmware screen, and the greeter's intro uses the same dark scheme.
+    colors = dict(tokens['colors']['dark'])
+    if args.palette:
+        colors.update(json.loads(args.palette.read_text())['schemes']['dark'])
+    elif data['schemes']:
+        colors.update(data['schemes']['dark'])
+    reduced = data['settings'].get('motion', {}).get('reducedMotion') is True
+    shapes = {name: fitted(points) for name, points in outlines().items() if name in SHAPES}
+    frames, timing = sequences(tokens['motion'], shapes, reduced)
+
+    dest.mkdir(parents=True)
+    for name, points, scale in frames:
+        render(polygon_svg(points, scale, colors['primary']), dest / f'{name}.png')
+    shutil.copy2(root / 'plymouth' / 'alvarium.plymouth', dest / 'alvarium.plymouth')
+    replacements = {
+        '@ENTER_FRAMES@': timing['enter'], '@CYCLE_FRAMES@': timing['cycle'], '@SHAPE_COUNT@': 1 if reduced else len(SHAPES),
+        '@COLLAPSE_FRAMES@': timing['collapse'],
+        '@MORPH@': '\n'.join(f'morph[{i}] = {value:.4f};' for i, value in enumerate(timing['raw'])),
+        '@ROTATION_MS@': 0 if reduced else round(tokens['motion']['durations']['durationExtraLong4'] * 14 / 3),
+        '@CANVAS_HEIGHT@': '%.4f' % (SHAPE_HEIGHT * PEAK_SCALE),
+        '@BACKGROUND@': rgb(colors['background']), '@ON_SURFACE@': rgb(colors['on_surface']),
+        '@ON_SURFACE_VARIANT@': rgb(colors['on_surface_variant']),
+    }
+    script = (root / 'plymouth' / 'alvarium.script').read_text()
+    for key, value in replacements.items():
+        script = script.replace(key, str(value))
+    if '@' in re.sub(r'#.*', '', script):
+        raise SystemExit('unreplaced placeholder in alvarium.script')
+    (dest / 'alvarium.script').write_text(script)
+    # The greeter's boot intro starts from the splash's own colours, which may be older
+    # than the current palette until the splash is re-installed.
+    (dest / 'colors.json').write_text(json.dumps({'background': colors['background'], 'primary': colors['primary']}) + '\n')
+    # Seconds the hand-off service holds Plymouth so the current cycle and the collapse can finish.
+    hold = 0 if reduced else (timing['cycle'] + timing['collapse']) / FPS + 0.1
+    (dest / 'handoff-seconds').write_text('%.2f\n' % hold)
+    print(dest)
+
+
+if __name__ == '__main__':
+    main()

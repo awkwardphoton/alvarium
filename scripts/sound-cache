@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Converts Alvarium's built sounds (assets/sounds/*.oga) to WAV in a cache folder,
+# since Qt's SoundEffect plays only WAV. Only new or changed sounds convert.
+# Usage: sound-cache FOLDER
+set -euo pipefail
+shell_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+out="${1:?Usage: sound-cache FOLDER}"
+mkdir -p -- "$out"
+for source in "$shell_root"/assets/sounds/*.oga; do
+    target="$out/$(basename -- "${source%.oga}").wav"
+    [[ -e "$target" && ! "$source" -nt "$target" ]] && continue
+    ffmpeg -v error -y -i "$source" -c:a pcm_s16le "$target.tmp.wav"
+    mv -- "$target.tmp.wav" "$target"
+done
+# Sounds since removed from the tokens go too.
+for target in "$out"/*.wav; do
+    [[ -e "$target" ]] || continue
+    [[ -e "$shell_root/assets/sounds/$(basename -- "${target%.wav}").oga" ]] || rm -f -- "$target"
+done

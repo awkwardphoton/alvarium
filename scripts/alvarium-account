@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Alvarium accounts: who uses this computer, and whether each is an adult or a child.
+
+Account types live in /etc/alvarium/accounts.json, which only root can write, so
+a child can't make themselves an adult. Reading needs no privileges:
+
+    alvarium-account type [USER]         adult, child or none
+    alvarium-account list                JSON: every person's account and its type
+
+Changing things runs as root through pkexec, installed root-owned at
+/usr/local/libexec/alvarium-account (scripts/install-alvarium-system):
+
+    alvarium-account create USER --full-name NAME --type adult|child [--admin]
+        (the password is read from standard input)
+    alvarium-account set-type USER adult|child
+    alvarium-account restrict-self
+        An account with no type yet makes itself a child. Needs no password,
+        since it only takes freedom away; run through alvarium-account-restrict-self.
+
+For tests, ALVARIUM_ACCOUNT_ROOT points the files at a fake root and
+ALVARIUM_ACCOUNT_DRY_RUN=1 records useradd/chpasswd instead of running them.
+Both are ignored when running as root.
+"""
+import argparse
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+
+TYPES = ('adult', 'child')
+USERNAME = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+FIRST_UID, LAST_UID = 1000, 60000
+NO_LOGIN = ('nologin', 'false')
+# Groups every account joins when they exist: sound, video, controllers and games.
+COMMON_GROUPS = ('audio', 'video', 'input', 'games')
+ADMIN_GROUP = 'wheel'
+
+
+class AccountError(Exception):
+    pass
+
+
+def testing():
+    return os.geteuid() != 0
+
+
+def root_path(path):
+    base = os.environ.get('ALVARIUM_ACCOUNT_ROOT', '') if testing() else ''
+    return os.path.join(base, path.lstrip('/')) if base else path
+
+
+def registry_path():
+    return root_path('/etc/alvarium/accounts.json')
+
+
+# Where a computer set up before the rename to Alvarium keeps the types. It is
+# read until the first change writes /etc/alvarium/accounts.json, so a child
+# account stays a child across the rename.
+def legacy_registry_path():
+    return root_path('/etc/strix/accounts.json')
+
+
+def read_registry():
+    path = registry_path()
+    if not os.path.exists(path) and os.path.exists(legacy_registry_path()):
+        path = legacy_registry_path()
+    try:
+        with open(path, encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data.get('accounts'), dict) else {'version': 1, 'accounts': {}}
+    except (OSError, ValueError, AttributeError):
+        return {'version': 1, 'accounts': {}}
+
+
+def write_registry(data):
+    path = registry_path()
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.accounts-')
+    with os.fdopen(handle, 'w', encoding='utf-8') as output:
+        json.dump(data, output, indent=2, sort_keys=True)
+        output.write('\n')
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def people():
+    """Accounts belonging to people: ordinary UIDs and a login shell."""
+    result = []
+    try:
+        with open(root_path('/etc/passwd'), encoding='utf-8') as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        fields = line.split(':')
+        if len(fields) < 7 or not fields[2].isdigit():
+            continue
+        uid = int(fields[2])
+        if FIRST_UID <= uid < LAST_UID and not fields[6].endswith(NO_LOGIN):
+            result.append({'user': fields[0], 'uid': uid, 'fullName': fields[4].split(',')[0], 'home': fields[5]})
+    return result
+
+
+def group_members(name):
+    try:
+        with open(root_path('/etc/group'), encoding='utf-8') as handle:
+            for line in handle:
+                fields = line.rstrip('\n').split(':')
+                if len(fields) >= 4 and fields[0] == name:
+                    return fields[3].split(',') if fields[3] else []
+    except OSError:
+        pass
+    return None
+
+
+def account_type(user):
+    kind = read_registry()['accounts'].get(user, {}).get('type')
+    return kind if kind in TYPES else 'none'
+
+
+def person(user):
+    match = next((entry for entry in people() if entry['user'] == user), None)
+    if not match:
+        raise AccountError(user + ' is not a person\'s account on this computer.')
+    return match
+
+
+def run(command, stdin=None):
+    if testing() and os.environ.get('ALVARIUM_ACCOUNT_DRY_RUN') == '1':
+        log = root_path('/commands.log')
+        with open(log, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps({'command': command, 'stdin': bool(stdin)}) + '\n')
+        return
+    result = subprocess.run(command, input=stdin, text=True, capture_output=True)
+    if result.returncode:
+        raise AccountError((result.stderr or result.stdout).strip() or (command[0] + ' failed.'))
+
+
+def set_type(user, kind):
+    if kind not in TYPES:
+        raise AccountError('An account is either adult or child.')
+    person(user)
+    data = read_registry()
+    data['accounts'][user] = {'type': kind}
+    write_registry(data)
+
+
+def caller():
+    uid = os.environ.get('PKEXEC_UID')
+    if uid is None or not uid.isdigit():
+        raise AccountError('This has to be run through pkexec.')
+    if testing():
+        entry = next((entry for entry in people() if entry['uid'] == int(uid)), None)
+        if not entry:
+            raise AccountError('Unknown caller.')
+        return entry['user']
+    return pwd.getpwuid(int(uid)).pw_name
+
+
+def create(user, full_name, kind, admin, password):
+    if not USERNAME.match(user):
+        raise AccountError('A username is lowercase letters, numbers, - and _, starting with a letter.')
+    if any(entry['user'] == user for entry in people()) or (not testing() and _exists(user)):
+        raise AccountError('There is already an account called ' + user + '.')
+    if kind not in TYPES:
+        raise AccountError('An account is either adult or child.')
+    if kind == 'child' and admin:
+        raise AccountError('A child\'s account can\'t administer the computer.')
+    if ':' in full_name or '\n' in full_name or len(full_name) > 100:
+        raise AccountError('That name can\'t be used.')
+    if len(password) < 4 or '\n' in password:
+        raise AccountError('The password needs at least 4 characters.')
+    groups = [name for name in COMMON_GROUPS + ((ADMIN_GROUP,) if admin else ()) if group_members(name) is not None]
+    command = ['useradd', '--create-home', '--shell', '/bin/bash', '--comment', full_name]
+    if groups:
+        command += ['--groups', ','.join(groups)]
+    run(command + ['--', user])
+    run(['chpasswd'], stdin=user + ':' + password + '\n')
+    if testing() and os.environ.get('ALVARIUM_ACCOUNT_DRY_RUN') == '1':
+        with open(root_path('/etc/passwd'), 'a', encoding='utf-8') as handle:
+            uid = max([entry['uid'] for entry in people()] + [FIRST_UID - 1]) + 1
+            handle.write(':'.join([user, 'x', str(uid), str(uid), full_name, '/home/' + user, '/bin/bash']) + '\n')
+    set_type(user, kind)
+
+
+def _exists(user):
+    try:
+        pwd.getpwnam(user)
+        return True
+    except KeyError:
+        return False
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='alvarium-account', description='Alvarium adult and child accounts.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    show = commands.add_parser('type')
+    show.add_argument('user', nargs='?')
+    commands.add_parser('list')
+    make = commands.add_parser('create')
+    make.add_argument('user')
+    make.add_argument('--full-name', default='')
+    make.add_argument('--type', required=True, choices=TYPES)
+    make.add_argument('--admin', action='store_true')
+    change = commands.add_parser('set-type')
+    change.add_argument('user')
+    change.add_argument('type', choices=TYPES)
+    commands.add_parser('restrict-self')
+    options = parser.parse_args(argv)
+    try:
+        if options.command == 'type':
+            user = options.user or pwd.getpwuid(os.getuid()).pw_name
+            print(account_type(user))
+        elif options.command == 'list':
+            admins = group_members(ADMIN_GROUP) or []
+            print(json.dumps([dict(entry, type=account_type(entry['user']), admin=entry['user'] in admins)
+                              for entry in people()]))
+        elif options.command == 'create':
+            password = sys.stdin.readline().rstrip('\n')
+            create(options.user, options.full_name.strip(), options.type, options.admin, password)
+        elif options.command == 'set-type':
+            set_type(options.user, options.type)
+        elif options.command == 'restrict-self':
+            user = caller()
+            if account_type(user) != 'none':
+                raise AccountError('This account is already set up.')
+            set_type(user, 'child')
+    except AccountError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

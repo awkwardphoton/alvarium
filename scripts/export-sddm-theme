@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Build a self-contained SDDM theme without touching system configuration."""
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / 'scripts'))
+from login_theme_data import collect  # noqa: E402
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('destination', type=Path)
+args = parser.parse_args()
+dest = args.destination.resolve()
+if dest.exists():
+    parser.error('destination must not already exist')
+dest.mkdir(parents=True)
+for name in ('Main.qml', 'Preview.qml', 'metadata.desktop', 'theme.conf'):
+    shutil.copy2(root / 'sddm' / name, dest / name)
+# Preserve the source layout used by relative QML imports under one theme directory.
+shared = dest / 'modules' / 'login'
+shutil.copytree(root / 'modules' / 'login', shared, symlinks=False)
+# Refresh independent design tokens from the canonical Alvarium sources.
+tokens = shared / 'styles'
+for name in ('Motion.qml', 'Spacing.qml', 'StateLayer.qml', 'TypeStyle.qml'):
+    shutil.copy2(root / name, tokens / name)
+(tokens / 'Typography.qml').write_text((root / 'Typography.qml').read_text().replace('"assets/fonts/', '"../../../assets/fonts/'))
+assets = dest / 'assets' 
+for folder in ('fonts', 'images'):
+    shutil.copytree(root / 'assets' / folder, assets / folder)
+for name in ('Main.qml', 'Preview.qml'):
+    path = dest / name
+    path.write_text(path.read_text().replace('../modules/', 'modules/').replace('../assets/', 'assets/'))
+data = collect(root)
+settings = data['settings']
+if data['schemes']:
+    (tokens / 'Palette.js').write_text('var schemes = ' + json.dumps(data['schemes']) + ';\n')
+mode = data['mode']
+theme_file = tokens / 'Theme.qml'
+theme_file.write_text(theme_file.read_text().replace('property string mode: "light"', 'property string mode: ' + json.dumps(mode)))
+for key in ('reducedMotion', 'scheme'):
+    value = settings.get('motion', {}).get(key)
+    motion_file = tokens / 'Motion.qml'
+    text = motion_file.read_text()
+    if key == 'reducedMotion' and isinstance(value, bool):
+        text = text.replace('property bool reducedMotion: false', 'property bool reducedMotion: ' + str(value).lower())
+    elif key == 'scheme' and value in ('standard', 'expressive'):
+        text = text.replace('property string scheme: "standard"', 'property string scheme: ' + json.dumps(value))
+    motion_file.write_text(text)
+font_scale = settings.get('typography', {}).get('fontScale', 1)
+if isinstance(font_scale, (int, float)) and 0.5 <= font_scale <= 3:
+    units_file = tokens / 'Units.qml'
+    units_file.write_text(units_file.read_text().replace('property real fontScale: 1', 'property real fontScale: ' + str(font_scale)))
+# Use the current desktop wallpaper, as recorded by the palette generator.
+has_wallpaper = data['wallpaper'] is not None
+if has_wallpaper:
+    shutil.copy2(data['wallpaper'], dest / 'wallpaper.png')
+(dest / 'theme.conf').write_text('[General]\nWallpaper=' + ('wallpaper.png' if has_wallpaper else '') + '\nAvatar=\nClockScale=' + str(data['clockScale']) + '\n')
+print(dest)

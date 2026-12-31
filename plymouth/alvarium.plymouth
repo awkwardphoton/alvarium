@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Alvarium
+Description=The Alvarium owl opens its eyes while the system starts
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/alvarium
+ScriptFile=/usr/share/plymouth/themes/alvarium/alvarium.script

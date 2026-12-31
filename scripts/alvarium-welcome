@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Runs the first-login Welcome screen (started by session/welcome.lua), then
+# ends the session so scripts/alvarium-session can start the one chosen.
+set -u
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+log="${XDG_STATE_HOME:-$HOME/.local/state}/alvarium"
+mkdir -p "$log"
+quickshell -p "$root/welcome.qml" >>"$log/welcome.log" 2>&1
+hyprctl dispatch 'hl.dsp.exit()'

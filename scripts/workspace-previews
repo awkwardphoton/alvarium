@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Cache small previews of visible workspaces in the session runtime directory."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+def query(name):
+    return json.loads(subprocess.check_output(['hyprctl', '-j', name], timeout=4))
+
+def workspace_id(monitor):
+    special = monitor.get('specialWorkspace', {}).get('id', 0)
+    return special or monitor['activeWorkspace']['id']
+
+def main():
+    runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+    session = hashlib.sha256(os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', 'session').encode()).hexdigest()[:12]
+    directory = runtime / 'bismuth-workspace-previews' / session
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    monitors = query('monitors')
+    workspaces = query('workspaces')
+    clients = query('clients')
+    layouts = {}
+    for workspace in workspaces:
+        monitor = next((m for m in monitors if m['name'] == workspace.get('monitor')), None)
+        if not monitor:
+            continue
+        scale = monitor.get('scale', 1)
+        width, height = monitor['width'] / scale, monitor['height'] / scale
+        if monitor.get('transform', 0) in (1, 3, 5, 7):
+            width, height = height, width
+        layouts[f"{monitor['name']}:{workspace['id']}"] = [
+            {'x': (c['at'][0] - monitor['x']) / width,
+             'y': (c['at'][1] - monitor['y']) / height,
+             'width': c['size'][0] / width, 'height': c['size'][1] / height,
+             'title': c.get('title') or c.get('class', 'Window')}
+            for c in clients if c.get('mapped') and c['workspace']['id'] == workspace['id']
+        ]
+    known = {w['id'] for w in workspaces}
+    manifest = directory / 'index.json'
+    previews = json.loads(manifest.read_text()) if manifest.exists() else {}
+    for key in list(previews):
+        if int(key.rsplit(':', 1)[1]) not in known:
+            Path(previews.pop(key)['path']).unlink(missing_ok=True)
+    for monitor in monitors:
+        name = monitor['name']
+        wid = workspace_id(monitor)
+        key = f'{name}:{wid}'
+        filename = hashlib.sha256(key.encode()).hexdigest()[:20] + '.png'
+        target = directory / filename
+        temporary = directory / (filename + '.tmp')
+        try:
+            subprocess.run(['grim', '-s', '0.2', '-o', name, '-t', 'png', str(temporary)],
+                           check=True, capture_output=True, timeout=4)
+            after = next((m for m in query('monitors') if m['name'] == name), None)
+            if after is None or workspace_id(after) != wid:
+                continue
+            temporary.replace(target)
+            target.chmod(0o600)
+            previews[key] = {'path': str(target), 'version': target.stat().st_mtime_ns}
+        except subprocess.SubprocessError:
+            pass  # Capture may be unavailable while the session is locked.
+        finally:
+            temporary.unlink(missing_ok=True)
+    temporary = manifest.with_suffix('.tmp')
+    temporary.write_text(json.dumps(previews))
+    temporary.replace(manifest)
+    manifest.chmod(0o600)
+    print(json.dumps({'previews': previews, 'layouts': layouts}))
+
+if __name__ == '__main__':
+    main()

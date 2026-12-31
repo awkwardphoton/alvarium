@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""System updates for Settings › System update: the base system and Alvarium.
+
+  alvarium-update system-status
+      Prints one JSON object: pacman updates waiting (checked against a
+      throwaway copy of the package databases, like checkupdates), AUR
+      updates when paru or yay is installed, and what an update would need.
+  alvarium-update alvarium-status
+      Prints one JSON object: the Alvarium release this checkout runs, the
+      releases on GitHub (read anonymously, as the repository is public; gh's
+      sign-in only when that fails, for a private fork), release notes for
+      every newer one, and whether updating can go ahead.
+  alvarium-update start system | start alvarium TAG
+      Starts the update in its own session and returns at once. Progress goes
+      to a state file (see below) that Settings watches, so the update lives
+      through the shell reloading itself halfway, which an Alvarium or Qt update
+      makes it do.
+  alvarium-update run system | run alvarium TAG
+      The update itself, in the foreground (what `start` runs).
+
+State files: $ALVARIUM_UPDATE_STATE (default ~/.local/state/alvarium)/update-system.json
+and update-alvarium.json, each {"state": "running"|"done"|"failed", "steps",
+"log", "message", "notes", ...}.
+
+For tests: ALVARIUM_UPDATE_CHECKOUT is the checkout (default: this one),
+ALVARIUM_UPDATE_REPO the GitHub repository, ALVARIUM_UPDATE_API the GitHub API
+(default https://api.github.com; a file:// folder works too), ALVARIUM_UPDATE_SUDO the command that
+runs pacman as root (default pkexec; empty runs it directly), and
+ALVARIUM_UPDATE_SYSTEM_HELPER the file whose presence means Alvarium is installed
+for every account. gh, git, pacman, fakeroot, checkupdates, paru and yay come
+from PATH.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent.parent
+CHECKOUT = Path(os.environ.get('ALVARIUM_UPDATE_CHECKOUT') or HERE)
+STATE_DIR = Path(os.environ.get('ALVARIUM_UPDATE_STATE') or Path.home() / '.local/state/alvarium')
+DEFAULT_REPO = 'awkwardphoton/alvarium'
+API = os.environ.get('ALVARIUM_UPDATE_API') or 'https://api.github.com'
+SYSTEM_HELPER = Path(os.environ.get('ALVARIUM_UPDATE_SYSTEM_HELPER') or '/usr/local/libexec/alvarium-account')
+SUDO = os.environ.get('ALVARIUM_UPDATE_SUDO', 'pkexec').split()
+PACMAN_DB = Path(os.environ.get('ALVARIUM_UPDATE_PACMAN_DB') or '/var/lib/pacman')
+RELEASE_TAG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+# Packages whose update only fully takes effect after a restart.
+RESTART_PACKAGES = re.compile(r'^(linux(-lts|-zen|-hardened)?|linux-firmware.*|nvidia.*|systemd|glibc|mesa|'
+                              r'amd-ucode|intel-ucode|dbus.*)$')
+# Lines in `pacman -Qu`, checkupdates, `paru -Qua` and `yay -Qua`: name old -> new [extra]
+UPDATE_LINE = re.compile(r'^(\S+)\s+(\S+)\s+->\s+(\S+)')
+VENVS = {'.venv-colors': 'scripts/color-requirements.txt', '.venv-icons': 'scripts/material-font-requirements.txt',
+         '.venv-cast': 'scripts/cast-requirements.txt'}
+ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+
+
+def run(command, check=False, **kwargs):
+    """A command's result; a missing program reads as exit code 127."""
+    try:
+        return subprocess.run([str(part) for part in command], capture_output=True, text=True, env=ENV,
+                              stdin=subprocess.DEVNULL, check=check, **kwargs)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(command, 127, '', f'{command[0]}: not installed')
+
+
+def credentials():
+    """git options: no stored credentials, and gh's sign-in when gh is there (for a
+    private fork; the public repository never asks)."""
+    return ['-c', 'credential.helper='] + (['-c', 'credential.helper=!gh auth git-credential'] if shutil.which('gh') else [])
+
+
+def git(*arguments, check=False):
+    return run(['git', '-C', CHECKOUT, *credentials(), *arguments], check=check)
+
+
+def short_home(path):
+    home = str(Path.home())
+    return '~' + str(path)[len(home):] if str(path).startswith(home + '/') else str(path)
+
+
+def parse_updates(text):
+    updates = []
+    for line in text.splitlines():
+        match = UPDATE_LINE.match(line.strip())
+        if match:
+            updates.append({'name': match[1], 'from': match[2], 'to': match[3]})
+    return updates
+
+
+# ---- The base system ------------------------------------------------------------
+
+def aur_helper():
+    return next((name for name in ('paru', 'yay') if shutil.which(name)), '')
+
+
+def pacman_updates():
+    """Updates from the repositories, without touching the real databases."""
+    if shutil.which('checkupdates'):
+        result = run(['checkupdates', '--nocolor'], timeout=300)
+        # checkupdates exits 2 when there's nothing to update.
+        if result.returncode in (0, 2):
+            return parse_updates(result.stdout), ''
+        return [], (result.stderr.strip() or 'checkupdates failed')
+    if shutil.which('fakeroot') and shutil.which('pacman'):
+        # What checkupdates does: sync a copy of the databases as a fake root.
+        with tempfile.TemporaryDirectory(prefix='alvarium-checkupdates-') as folder:
+            os.symlink(PACMAN_DB / 'local', Path(folder) / 'local')
+            synced = run(['fakeroot', '--', 'pacman', '-Sy', '--disable-sandbox', '--dbpath', folder, '--logfile', '/dev/null'], timeout=300)
+            if synced.returncode != 0:
+                return [], 'Could not check for updates: ' + (synced.stderr.strip().splitlines() or ['no network?'])[-1]
+            listed = run(['pacman', '-Qu', '--dbpath', folder], timeout=60)
+            return parse_updates(listed.stdout), ''
+    if shutil.which('pacman'):
+        # Only as fresh as the last `pacman -Sy`.
+        return parse_updates(run(['pacman', '-Qu']).stdout), 'stale'
+    return [], 'This system has no pacman.'
+
+
+def restart_names(updates):
+    """The updates that need a restart, with linux-firmware's many parts as one."""
+    names = {re.sub(r'^linux-firmware-.*', 'linux-firmware', update['name'])
+             for update in updates if RESTART_PACKAGES.match(update['name'])}
+    return sorted(names)
+
+
+def system_status():
+    updates, problem = pacman_updates()
+    helper = aur_helper()
+    aur, aur_problem = [], ''
+    if helper:
+        result = run([helper, '-Qua'], timeout=300)
+        aur = parse_updates(result.stdout)
+        if result.returncode not in (0, 1) and not aur:
+            aur_problem = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f'{helper} failed'
+    restart = restart_names(updates)
+    message = ''
+    if problem == 'stale':
+        message = 'Install pacman-contrib (or fakeroot) for an up-to-date check; this list is from the last sync.'
+    elif problem:
+        message = problem
+    return {
+        'pacman': updates,
+        'aur': aur,
+        'aurHelper': helper,
+        'aurProblem': aur_problem,
+        'restartNeeded': restart,
+        'problem': message if problem != 'stale' else '',
+        'note': message if problem == 'stale' else '',
+        'busy': (PACMAN_DB / 'db.lck').exists(),
+        'checkedAt': int(time.time()),
+    }
+
+
+# ---- Alvarium ----------------------------------------------------------------------
+
+def repo():
+    if os.environ.get('ALVARIUM_UPDATE_REPO'):
+        return os.environ['ALVARIUM_UPDATE_REPO']
+    url = git('remote', 'get-url', 'origin').stdout.strip()
+    match = re.search(r'github\.com[:/]([^/]+/[^/]+?)(\.git)?/?$', url)
+    return match[1] if match else DEFAULT_REPO
+
+
+def anonymous_releases(repository):
+    """Releases from the public API, in gh's shape plus their notes, or (None, error)."""
+    import urllib.error
+    import urllib.request
+    url = f'{API.rstrip("/")}/repos/{repository}/releases'
+    if not url.startswith('file:'):
+        url += '?per_page=100'
+    request = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
+                                                   'User-Agent': 'alvarium-update'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as error:
+        return None, f'GitHub answered {error.code} {error.reason}'
+    except (OSError, ValueError) as error:
+        return None, str(getattr(error, 'reason', error))
+    if not isinstance(data, list):
+        return None, 'GitHub gave an answer Settings could not read'
+    items = [{'tagName': item.get('tag_name') or '', 'name': item.get('name') or '', 'publishedAt': item.get('published_at') or '',
+              'isPrerelease': bool(item.get('prerelease')), 'isLatest': False, 'body': item.get('body') or ''}
+             for item in data if isinstance(item, dict) and not item.get('draft')]
+    stable = sorted((item for item in items if not item['isPrerelease']), key=lambda item: item['publishedAt'])
+    if stable:
+        stable[-1]['isLatest'] = True
+    return items, ''
+
+
+def releases(repository):
+    """Releases oldest first, and how they were read: 'anonymous' or 'gh'."""
+    items, error = anonymous_releases(repository)
+    how = 'anonymous'
+    if items is None:
+        if not shutil.which('gh') or run(['gh', 'auth', 'status', '--hostname', 'github.com'], timeout=30).returncode != 0:
+            return None, error, ''
+        items, error = gh_releases(repository)
+        how = 'gh'
+        if items is None:
+            return None, error, ''
+    items = [item for item in items if RELEASE_TAG.match(item.get('tagName', ''))]
+    # Oldest first: the changelog reads from yours to the newest.
+    items.sort(key=lambda item: item.get('publishedAt') or '')
+    return items, '', how
+
+
+def gh_releases(repository):
+    result = run(['gh', 'release', 'list', '--repo', repository, '--limit', '100',
+                  '--json', 'tagName,name,publishedAt,isLatest,isPrerelease'], timeout=60)
+    if result.returncode != 0:
+        return None, result.stderr.strip() or 'gh release list failed'
+    try:
+        items = json.loads(result.stdout or '[]')
+    except ValueError:
+        return None, 'gh gave an answer Settings could not read'
+    return items, ''
+
+
+def release_notes(repository, tag):
+    result = run(['gh', 'release', 'view', tag, '--repo', repository, '--json', 'body'], timeout=60)
+    try:
+        return json.loads(result.stdout).get('body', '') if result.returncode == 0 else ''
+    except ValueError:
+        return ''
+
+
+def checkout_state():
+    """What git says about the checkout, and the problem that stops updating, if any."""
+    state = {'checkout': str(CHECKOUT), 'shortCheckout': short_home(CHECKOUT), 'git': False, 'branch': '',
+             'commit': '', 'tags': [], 'dirty': []}
+    if not shutil.which('git'):
+        return state, ('no-git', 'git isn\'t installed, so Alvarium can\'t update itself. Install it with: sudo pacman -S git')
+    inside = git('rev-parse', '--show-toplevel')
+    if inside.returncode != 0 or Path(inside.stdout.strip()).resolve() != CHECKOUT.resolve():
+        return state, ('not-git', f'This copy of Alvarium in {state["shortCheckout"]} wasn\'t installed from GitHub, so it '
+                       'can\'t update itself from here. Installing from the Alvarium ISO with the GitHub step done, or '
+                       f'cloning {DEFAULT_REPO} there, makes it updatable.')
+    state['git'] = True
+    state['commit'] = git('rev-parse', '--short', 'HEAD').stdout.strip()
+    state['branch'] = git('symbolic-ref', '-q', '--short', 'HEAD').stdout.strip()
+    state['tags'] = git('tag', '--points-at', 'HEAD').stdout.split()
+    state['dirty'] = [line[3:] for line in git('status', '--porcelain=v1', '--untracked-files=no').stdout.splitlines()]
+    return state, None
+
+
+def alvarium_status():
+    state, problem = checkout_state()
+    status = dict(state, repo=DEFAULT_REPO, current='', releases=[], latest='', signedIn=False, canUpdate=False,
+                  problem='', message='')
+    if problem:
+        status['problem'], status['message'] = problem
+        return status
+    status['repo'] = repository = repo()
+    items, error, how = releases(repository)
+    status['signedIn'] = how == 'gh'
+    if items is None:
+        if '404' in error and not shutil.which('gh'):
+            status['problem'], status['message'] = 'no-gh', (
+                f'GitHub has no public repository {repository}. If it\'s a private fork, install the GitHub CLI '
+                '(sudo pacman -S github-cli), sign in, then check again.')
+        elif '404' in error:
+            status['problem'], status['message'] = 'signed-out', (
+                f'GitHub has no public repository {repository}. If it\'s a private fork, sign in to GitHub, then '
+                'check again.')
+        else:
+            status['problem'], status['message'] = 'offline', f'Couldn\'t get Alvarium releases from GitHub: {error}'
+        return status
+    tags = {item['tagName'] for item in items}
+    status['current'] = current = next((tag for tag in state['tags'] if tag in tags), '')
+    position = next((index for index, item in enumerate(items) if item['tagName'] == current), -1)
+    stable = [item for item in items if not item.get('isPrerelease')]
+    latest = next((item['tagName'] for item in items if item.get('isLatest')), stable[-1]['tagName'] if stable else '')
+    status['latest'] = latest
+    for index, item in enumerate(items):
+        newer = position >= 0 and index > position
+        status['releases'].append({'tag': item['tagName'], 'name': item.get('name') or item['tagName'],
+                                   'publishedAt': item.get('publishedAt', ''), 'latest': item['tagName'] == latest,
+                                   'prerelease': bool(item.get('isPrerelease')), 'current': index == position,
+                                   'newer': newer, 'notes': (item.get('body', '') if how == 'anonymous'
+                                                             else release_notes(repository, item['tagName'])) if newer else ''})
+    if state['branch']:
+        status['problem'], status['message'] = 'branch', (
+            f'This copy of Alvarium follows the branch {state["branch"]} rather than a release, so it\'s kept up to date '
+            f'with git, not from here. To follow releases instead, check one out: git -C {state["shortCheckout"]} '
+            f'checkout {latest or "TAG"}')
+    elif not current:
+        status['problem'], status['message'] = 'not-release', (
+            f'This copy of Alvarium is at commit {state["commit"]}, which isn\'t a release, so it isn\'t switched from '
+            f'here in case that loses work. Check out a release with git: git -C {state["shortCheckout"]} checkout '
+            f'{latest or "TAG"}')
+    elif state['dirty']:
+        count = len(state['dirty'])
+        status['problem'], status['message'] = 'dirty', (
+            f'{count} file{"s" if count != 1 else ""} in {state["shortCheckout"]} {"have" if count != 1 else "has"} '
+            f'been changed, so updating would mix your changes into the new release. Keep them somewhere first, for '
+            f'example with git -C {state["shortCheckout"]} stash, or undo them with git -C {state["shortCheckout"]} '
+            'checkout -- . and check again.')
+    status['canUpdate'] = not status['problem']
+    return status
+
+
+# ---- Running an update ----------------------------------------------------------
+
+class Progress:
+    """The state file Settings watches, rewritten whole on every change."""
+    def __init__(self, kind, **fields):
+        self.path = STATE_DIR / f'update-{kind}.json'
+        self.state = {'kind': kind, 'state': 'running', 'pid': os.getpid(), 'startedAt': int(time.time()),
+                      'steps': [], 'log': [], 'message': '', 'notes': [], **fields}
+        self.save()
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=f'.{self.path.name}-', dir=self.path.parent)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump(self.state, stream)
+        os.replace(temporary, self.path)
+
+    def step(self, text):
+        for step in self.state['steps']:
+            if step['state'] == 'running':
+                step['state'] = 'done'
+        self.state['steps'].append({'text': text, 'state': 'running'})
+        self.log(text)
+
+    def log(self, text):
+        print(text, flush=True)
+        self.state['log'] = (self.state['log'] + [text])[-200:]
+        self.save()
+
+    def note(self, text):
+        self.state['notes'].append(text)
+        self.save()
+
+    def finish(self, ok, message):
+        for step in self.state['steps']:
+            if step['state'] == 'running':
+                step['state'] = 'done' if ok else 'failed'
+        self.state.update(state='done' if ok else 'failed', message=message, finishedAt=int(time.time()))
+        self.save()
+        return 0 if ok else 1
+
+
+def stream(progress, command, cwd=None):
+    """Runs a command, logging its output; returns its exit code."""
+    progress.log('$ ' + ' '.join(str(part) for part in command))
+    try:
+        process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True, errors='replace', env=ENV, cwd=cwd)
+    except FileNotFoundError:
+        progress.log(f'{command[0]}: not installed')
+        return 127
+    for line in process.stdout:
+        progress.log(line.rstrip('\n'))
+    return process.wait()
+
+
+def running(kind):
+    """The state of an update of this kind still going, or None."""
+    try:
+        state = json.loads((STATE_DIR / f'update-{kind}.json').read_text())
+    except (OSError, ValueError):
+        return None
+    if state.get('state') != 'running':
+        return None
+    try:
+        os.kill(int(state.get('pid', 0)), 0)
+    except (OSError, ValueError):
+        return None
+    return state
+
+
+def run_system():
+    progress = Progress('system')
+    before, _ = pacman_updates()
+    restart = restart_names(before)
+    progress.step('Update system packages')
+    if (PACMAN_DB / 'db.lck').exists():
+        return progress.finish(False, 'Another package manager is running (pacman\'s database is locked). Try again '
+                                      'when it has finished.')
+    code = stream(progress, [*SUDO, 'pacman', '-Syu', '--noconfirm', '--noprogressbar'])
+    if code == 126 and SUDO[:1] == ['pkexec']:
+        return progress.finish(False, 'The administrator password wasn\'t given, so nothing was updated.')
+    if code == 127 and SUDO[:1] == ['pkexec']:
+        return progress.finish(False, 'Couldn\'t ask for the administrator password. Is the Alvarium shell running?')
+    if code != 0:
+        return progress.finish(False, f'pacman stopped with an error (exit {code}). The full log is in '
+                                      f'{short_home(STATE_DIR / "update-system.log")}.')
+    if restart:
+        progress.note('Restart to finish updating ' + ', '.join(restart) + '.')
+    if aur_helper():
+        progress.note(f'AUR packages are updated separately, with {aur_helper()}.')
+    return progress.finish(True, 'System packages are up to date.')
+
+
+def changed(old, new, *paths):
+    return bool(git('diff', '--name-only', old, new, '--', *paths).stdout.strip())
+
+
+def run_alvarium(tag):
+    progress = Progress('alvarium', tag=tag)
+    if not RELEASE_TAG.match(tag):
+        return progress.finish(False, 'That isn\'t an Alvarium release.')
+    state, problem = checkout_state()
+    if problem:
+        return progress.finish(False, problem[1])
+    if state['branch']:
+        return progress.finish(False, f'This copy of Alvarium follows the branch {state["branch"]}; update it with git.')
+    if state['dirty']:
+        return progress.finish(False, 'This copy of Alvarium has changes of yours; keep or undo them first.')
+    old = git('rev-parse', 'HEAD').stdout.strip()
+    progress.state['from'] = next(iter(state['tags']), state['commit'])
+
+    progress.step('Download Alvarium releases')
+    if stream(progress, ['git', '-C', CHECKOUT, *credentials(), 'fetch', '--tags', '--quiet', 'origin']) != 0:
+        return progress.finish(False, 'Couldn\'t download from GitHub. Check that you\'re online.')
+    target = git('rev-parse', '--verify', '--quiet', f'refs/tags/{tag}^{{commit}}').stdout.strip()
+    if not target:
+        return progress.finish(False, f'GitHub has no release called {tag}.')
+
+    progress.step(f'Switch to Alvarium {tag}')
+    if stream(progress, ['git', '-C', CHECKOUT, 'checkout', '--quiet', f'refs/tags/{tag}']) != 0:
+        return progress.finish(False, f'git couldn\'t switch to {tag}; nothing was changed.')
+
+    # What the installer does after copying Alvarium, for the parts this release changed.
+    progress.step('Finish setting up')
+    venvs = [name for name, requirements in VENVS.items()
+             if (CHECKOUT / name / 'bin/python').exists() and changed(old, target, requirements)]
+    plan = {'venvs': [{'.venv-colors': 'colors', '.venv-icons': 'icons', '.venv-cast': 'cast'}[name] for name in venvs],
+            'launchers': True}
+    installer = CHECKOUT / 'scripts/alvarium-install'
+    failed = ''
+    if installer.exists():
+        # The new release's own installer, which knows what the new release needs.
+        if stream(progress, [installer, 'run', '--plan', json.dumps(plan)]) != 0:
+            failed = (f'Alvarium is now at {tag}, but setting up its apps failed. The full log is in '
+                      f'{short_home(STATE_DIR / "update-alvarium.log")}.')
+    else:
+        progress.log('This release has no scripts/alvarium-install; nothing more to set up.')
+    if changed(old, target, 'session/adult.lua'):
+        progress.note('This release changes the Hyprland config template (session/adult.lua). Your '
+                      '~/.config/hypr/hyprland.lua was left as it is.')
+    if SYSTEM_HELPER.exists():
+        # install-alvarium-system copies the whole checkout to /opt/alvarium, so that copy is now behind.
+        progress.note('Alvarium is also installed for every account. To bring that copy up to date, run in a '
+                      f'terminal: sudo {short_home(CHECKOUT)}/scripts/install-alvarium-system')
+
+    progress.step('Reload Alvarium')
+    reload = CHECKOUT / 'scripts/reload-shell'
+    progress.finish(not failed, failed or f'Alvarium is now at {tag}.')
+    if reload.exists():
+        # Settings closes as the shell reloads; open it again on this page.
+        stream(progress, [reload])
+        shell = CHECKOUT / 'shell.qml'
+        if shell.exists():
+            for _ in range(10):
+                time.sleep(1)
+                if run(['quickshell', 'ipc', '-p', shell, 'call', 'settings', 'openPage', 'update']).returncode == 0:
+                    break
+    return 0 if not failed else 1
+
+
+def start(arguments):
+    kind = arguments[0] if arguments else ''
+    if kind not in ('system', 'alvarium') or (kind == 'alvarium' and len(arguments) != 2):
+        sys.exit('usage: alvarium-update start system | start alvarium TAG')
+    if running(kind):
+        sys.exit('An update is already running.')
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / f'update-{kind}.log', 'w') as log:
+        process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'run', *arguments],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True, env=os.environ)
+    # Returns once the update has written its state file, so Settings shows it.
+    for _ in range(50):
+        try:
+            if json.loads((STATE_DIR / f'update-{kind}.json').read_text()).get('pid') == process.pid:
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.1)
+
+
+def main():
+    command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ''), sys.argv[2:]
+    if command == 'system-status':
+        print(json.dumps(system_status()))
+    elif command == 'alvarium-status':
+        print(json.dumps(alvarium_status()))
+    elif command == 'start':
+        start(arguments)
+    elif command == 'run' and arguments[:1] == ['system']:
+        sys.exit(run_system())
+    elif command == 'run' and arguments[:1] == ['alvarium'] and len(arguments) == 2:
+        sys.exit(run_alvarium(arguments[1]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

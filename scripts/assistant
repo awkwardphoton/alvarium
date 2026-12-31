@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Toggle Alvarium's assistant on Hyprland's focused monitor."""
+import json
+from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parent.parent
+monitors = json.loads(subprocess.check_output(['hyprctl', '-j', 'monitors'], timeout=5))
+monitor = next((item for item in monitors if item.get('focused')), monitors[0] if monitors else None)
+if monitor is None:
+    raise SystemExit('No monitor available for the assistant')
+subprocess.run(['quickshell', 'ipc', '-p', str(root / 'shell.qml'), 'call',
+                'assistant-' + monitor['name'], 'toggle'], check=True, timeout=10)

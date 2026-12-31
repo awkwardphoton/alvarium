@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Build the Alvarium install ISO: Arch's releng profile, plus iso/ from this
+# checkout, plus a copy of this checkout at /opt/alvarium.
+#
+#   sudo scripts/build-iso [--out DIR] [--work DIR]
+#
+# Booting the ISO opens the Alvarium installer (installer.qml in system mode):
+# Bluetooth, Wi-Fi, a disk, your account and options, then
+# scripts/alvarium-install-system installs Arch with Alvarium on that disk.
+#
+# Needs root (mkarchiso does) and the archiso and librsvg packages. It writes
+# only in the work directory (default /var/tmp/alvarium-iso) and the output
+# directory (default iso/out); nothing about this computer's boot or disks
+# changes. The copy holds this checkout's tracked files as they are on disk,
+# so `git add` new files first. Build from a release tag (scripts/release tag)
+# and the ISO knows its release; scripts/release publish attaches it.
+#
+# Test it with scripts/test-iso.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+out="$root/iso/out"
+work=/var/tmp/alvarium-iso
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --out) out="$(realpath -m -- "${2:?--out needs a directory}")"; shift 2 ;;
+        --work) work="$(realpath -m -- "${2:?--work needs a directory}")"; shift 2 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+if (( EUID != 0 )); then
+    echo "mkarchiso needs root: sudo $0 $*" >&2
+    exit 1
+fi
+for tool in mkarchiso rsvg-convert git python3; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install it first: pacman -S --needed archiso librsvg git python" >&2; exit 1; }
+done
+releng=/usr/share/archiso/configs/releng
+[[ -d "$releng" ]] || { echo "No releng profile at $releng (is archiso installed?)" >&2; exit 1; }
+case "$work" in /|/home|/home/*/|/var|/var/tmp|"$root") echo "Refusing to use $work as the work directory" >&2; exit 1 ;; esac
+# Everything not needing root runs as you, so files in the checkout stay yours.
+owner="${SUDO_USER:-root}"
+as_owner() { if [[ "$owner" != root ]]; then runuser -u "$owner" -- "$@"; else "$@"; fi; }
+
+say() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
+
+say "Preparing the profile in $work"
+rm -rf -- "$work"
+install -d -m 755 "$work"
+profile="$work/profile"
+cp -a "$releng" "$profile"
+airootfs="$profile/airootfs"
+
+# Networking: NetworkManager (Quickshell's Wi-Fi backend) instead of releng's
+# iwd and systemd-networkd, which would fight over the same devices.
+rm -f "$airootfs"/etc/systemd/system/multi-user.target.wants/{iwd,systemd-networkd}.service \
+      "$airootfs"/etc/systemd/system/sockets.target.wants/systemd-networkd.socket \
+      "$airootfs"/etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service \
+      "$airootfs"/etc/systemd/system/dbus-org.freedesktop.network1.service \
+      "$airootfs"/etc/systemd/network/20-{ethernet,wlan,wwan}.network
+rm -rf "$airootfs"/etc/systemd/system/systemd-networkd-wait-online.service.d
+cp -a "$root/iso/airootfs/." "$airootfs/"
+grep -v '^#' "$root/iso/packages.x86_64" | sed '/^\s*$/d' >> "$profile/packages.x86_64"
+cat "$root/iso/profiledef.sh" >> "$profile/profiledef.sh"
+
+say "Copying Alvarium to /opt/alvarium"
+alvarium="$airootfs/opt/alvarium"
+install -d "$alvarium"
+executables=()
+while IFS= read -r -d '' file; do
+    [[ -e "$root/$file" || -L "$root/$file" ]] || continue
+    install -d "$alvarium/$(dirname -- "$file")"
+    cp -a -- "$root/$file" "$alvarium/$file"
+    [[ -f "$root/$file" && ! -L "$root/$file" && -x "$root/$file" ]] && executables+=("$file")
+done < <(as_owner git -C "$root" ls-files -z --cached)
+{
+    echo "# Executables in the Alvarium copy (written by scripts/build-iso)."
+    for file in "${executables[@]}"; do printf 'file_permissions["/opt/alvarium/%s"]="0:0:755"\n' "$file"; done
+} >> "$profile/profiledef.sh"
+# Which Alvarium this is, so the installer can tell whether a newer release exists.
+python3 -c 'import json, sys; print(json.dumps({"commit": sys.argv[1], "tag": sys.argv[2]}))' \
+    "$(as_owner git -C "$root" rev-parse HEAD)" "$(as_owner git -C "$root" describe --tags --exact-match 2>/dev/null || true)" \
+    > "$alvarium/.alvarium-version"
+printf '    %d files, %d executable\n' "$(find "$alvarium" -type f | wc -l)" "${#executables[@]}"
+
+say "Making the installer's colors from assets/wallpapers/default.jpg"
+# The installer's palette comes from the default wallpaper, so changing that
+# image changes the ISO's colors. The colors venv also goes on the ISO, as
+# /opt/alvarium/.venv-colors, so the installer can recolor itself from the
+# wallpaper of a release you pick on the GitHub step.
+install -d -o "$owner" "$work/colors-venv"
+as_owner python3 -m venv "$work/colors-venv"
+as_owner "$work/colors-venv/bin/pip" install -q --disable-pip-version-check -r "$root/scripts/color-requirements.txt"
+cp -a "$work/colors-venv" "$alvarium/.venv-colors"
+colors_python="$work/colors-venv/bin/python"
+as_owner "$colors_python" "$root/scripts/dynamic-colors.py" --artwork "$root/assets/wallpapers/default.jpg" > "$work/installer-palette.json"
+python3 -c 'import json, sys; json.load(open(sys.argv[1]))["schemes"]["light"]["primary"]' "$work/installer-palette.json" \
+    || { echo "Could not make the installer's colors" >&2; exit 1; }
+install -Dm644 "$work/installer-palette.json" "$airootfs/etc/alvarium/installer-palette.json"
+
+say "Rendering the Alvarium boot splash"
+install -d -o "$owner" "$work/splash-build"
+as_owner python3 "$root/scripts/export-plymouth-theme" --palette "$work/installer-palette.json" "$work/splash-build/alvarium"
+install -d "$airootfs/usr/share/plymouth/themes"
+cp -a "$work/splash-build/alvarium" "$airootfs/usr/share/plymouth/themes/alvarium"
+install -Dm755 "$root/plymouth/alvarium-boot-handoff" "$airootfs/usr/local/lib/alvarium/alvarium-boot-handoff"
+install -Dm644 "$root/plymouth/alvarium-boot-handoff.service" "$airootfs/etc/systemd/system/alvarium-boot-handoff.service"
+# The plymouth hook goes right after udev, as scripts/install-plymouth-theme does.
+# kms puts the graphics drivers in the initramfs (releng leaves them out), so
+# the splash has a screen to draw on from the start.
+sed -i -E -e 's/^(HOOKS=\(.*\budev\b)/\1 plymouth/' -e 's/^(HOOKS=\(.*\bmodconf\b)/\1 kms/' "$airootfs/etc/mkinitcpio.conf.d/archiso.conf"
+grep -q 'udev plymouth' "$airootfs/etc/mkinitcpio.conf.d/archiso.conf" || { echo "Could not add the plymouth hook" >&2; exit 1; }
+grep -q 'modconf kms' "$airootfs/etc/mkinitcpio.conf.d/archiso.conf" || { echo "Could not add the kms hook" >&2; exit 1; }
+
+# Boot menus: the normal entry shows the splash; a "no splash" entry beside it
+# boots exactly like releng, in case the splash ever gets in the way.
+entries="$profile/efiboot/loader/entries"
+sed -E -e 's/^title .*/title    Alvarium install medium (%ARCH%, UEFI, no splash)/' -e 's/^sort-key .*/sort-key 02/' \
+    "$entries/01-archiso-linux.conf" > "$entries/02-alvarium-nosplash.conf"
+sed -i -E -e 's/^title .*/title    Alvarium install medium (%ARCH%, UEFI)/' -e '/^options/ s/$/ quiet splash/' "$entries/01-archiso-linux.conf"
+mv "$entries/02-archiso-speech-linux.conf" "$entries/03-archiso-speech-linux.conf"
+sed -i -E 's/^sort-key .*/sort-key 03/' "$entries/03-archiso-speech-linux.conf"
+syslinux="$profile/syslinux/archiso_sys-linux.cfg"
+python3 - "$syslinux" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+first, rest = text.split('\n\n', 1)
+nosplash = first.replace('LABEL arch\n', 'LABEL alvariumnosplash\n').replace('install medium (%ARCH%, BIOS)', 'install medium (%ARCH%, BIOS, no splash)')
+first = first.replace('%KERNEL_PARAMS%', '%KERNEL_PARAMS% quiet splash')
+text = first + '\n\n' + nosplash + '\n\n' + rest
+open(path, 'w').write(text.replace('Arch Linux install medium', 'Alvarium install medium'))
+PY
+grep -q 'quiet splash' "$entries/01-archiso-linux.conf" "$syslinux"
+
+say "Building the ISO (this takes a while)"
+install -d "$out"
+mkarchiso -v -r -w "$work/mkarchiso" -o "$out" "$profile"
+iso="$(ls -t "$out"/alvarium-*.iso | head -n1)"
+[[ "$owner" == root ]] || chown "$owner:" "$out" "$iso"
+rm -rf -- "$work"
+say "Built $iso ($(du -h "$iso" | cut -f1))"
+echo "Try it in a VM: scripts/test-iso $iso"

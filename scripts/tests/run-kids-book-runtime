@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Runs the Kids Space book reader test against a throwaway settings file
+# and books folder holding a small two-page PDF with real text.
+# KIDS_CAPTURE=<folder> saves screenshots (needs a real display).
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+test_file="$(mktemp "$root/.kids-book-runtime-XXXXXX.qml")"
+runtime_dir="$(mktemp -d)"
+trap 'rm -f "$test_file"; rm -rf "$runtime_dir"' EXIT
+mkdir -p "$runtime_dir/books"
+python3 "$root/scripts/tests/make_test_book.py" "$runtime_dir/books/Bubbles the Fish.pdf"
+printf '{"name": "Leo", "apps": [], "bookFolder": "%s", "videoFolder": "%s"}\n' "$runtime_dir/books" "$runtime_dir/videos" > "$runtime_dir/kids-space.json"
+cp "$root/scripts/tests/kids-book-runtime.qml" "$test_file"
+platform=()
+[[ -z "${KIDS_CAPTURE:-}" ]] && platform=(QT_QPA_PLATFORM=offscreen)
+output="$(env "${platform[@]}" XDG_RUNTIME_DIR="$runtime_dir" ALVARIUM_KIDS_CONFIG="$runtime_dir/kids-space.json" \
+    ALVARIUM_KIDS_BOOK_CACHE="$runtime_dir/cache" ALVARIUM_KIDS_WINDOWED=1 ALVARIUM_KIDS_QUIET=1 \
+    timeout 90 quickshell -p "$test_file" 2>&1 || true)"
+if ! grep -q KIDS_BOOK_RUNTIME_PASS <<<"$output"; then
+    grep -E "KIDS_BOOK|ERROR|WARN|qml:|kids-book|FAIL|Actual|Expected|Loc" <<<"$output" | grep -v "QT_QPA\|WAYLAND" >&2 || true
+    echo "kids-book runtime: FAIL" >&2
+    exit 1
+fi
+python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert list(data["bookPages"].values()) == [1], data' "$runtime_dir/kids-space.json"
+echo "kids-book runtime: PASS"

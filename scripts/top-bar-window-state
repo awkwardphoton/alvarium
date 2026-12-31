@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Report monitors whose active workspace contains a screen-filling window."""
+import json
+import subprocess
+
+
+def workspace_key(workspace):
+    """A workspace's name, or its id where Hyprland gives no name.
+
+    Hyprland 0.56 gives special workspaces a name but no id; older versions
+    gave ids, negative for special workspaces."""
+    workspace = workspace or {}
+    return workspace.get('name') or workspace.get('id')
+
+
+def filled_monitors(monitors, clients):
+    filled = []
+    for monitor in monitors:
+        scale = monitor.get('scale', 1)
+        width, height = monitor['width'] / scale, monitor['height'] / scale
+        if monitor.get('transform', 0) % 2:
+            width, height = height, width
+        left, top, right, bottom = monitor.get('reserved', [0, 0, 0, 0])
+        x, y = monitor['x'] + left, monitor['y'] + top
+        width, height = width - left - right, height - top - bottom
+        workspace = workspace_key(monitor.get('specialWorkspace')) or workspace_key(monitor['activeWorkspace'])
+        for client in clients:
+            if not client.get('mapped') or client.get('hidden') or client.get('monitor') != monitor['id']:
+                continue
+            if workspace_key(client.get('workspace')) != workspace and not client.get('pinned'):
+                continue
+            if client.get('fullscreen', 0):
+                filled.append(monitor['name'])
+                break
+            cx, cy = client['at']
+            cw, ch = client['size']
+            if (abs(cx - x) <= 2 and abs(cw - width) <= 2
+                    and abs(cy - y) <= 2 and abs(cy + ch - (y + height)) <= 2):
+                filled.append(monitor['name'])
+                break
+    return filled
+
+
+if __name__ == '__main__':
+    def query(kind):
+        return json.loads(subprocess.check_output(['hyprctl', '-j', kind], text=True, timeout=3))
+    print(json.dumps(filled_monitors(query('monitors'), query('clients'))))

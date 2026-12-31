@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Validate and atomically persist preferences edited by Alvarium Settings."""
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+WIDGET_TYPES = {'weather', 'calendar', 'bus', 'turntable', 'battery', 'clock', 'digital', 'media', 'timers', 'users'}
+# A bus widget's stop: the NaPTAN ID of a single stop, not a stop area.
+BUS_STOP = re.compile(r'^[0-9]{3}(?!G)[0-9A-Z]{3,13}$')
+# The one line a bus widget shows, such as 292 or N15.
+BUS_LINE = re.compile(r'^[0-9A-Z]{1,6}$')
+# What a turntable widget's small button does.
+TURNTABLE_ACTIONS = {'next', 'previous', 'shuffle', 'repeat'}
+WIDGET_OPTIONS = {'bus': {'stop', 'line'}, 'turntable': {'action'}}
+
+
+def validate_widgets(widgets):
+    if not isinstance(widgets, list) or len(widgets) > 64:
+        raise ValueError('Invalid desktop widgets')
+    for widget in widgets:
+        options = WIDGET_OPTIONS.get(widget.get('type'), set()) if isinstance(widget, dict) else set()
+        if not isinstance(widget, dict) or not {'type', 'column', 'row', 'columns', 'rows'} <= set(widget) <= {'type', 'column', 'row', 'columns', 'rows'} | options:
+            raise ValueError('Invalid desktop widget')
+        if 'stop' in widget and not (isinstance(widget['stop'], str) and BUS_STOP.match(widget['stop'])):
+            raise ValueError('Invalid bus stop')
+        if 'line' in widget and not (isinstance(widget['line'], str) and BUS_LINE.match(widget['line'])):
+            raise ValueError('Invalid bus line')
+        if 'action' in widget and widget['action'] not in TURNTABLE_ACTIONS:
+            raise ValueError('Invalid turntable action')
+        if widget['type'] not in WIDGET_TYPES:
+            raise ValueError('Unknown desktop widget')
+        for key, low, high in (('column', -64, 63), ('row', -64, 63), ('columns', 1, 8), ('rows', 1, 8)):
+            value = widget[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError('Desktop widget placement out of range')
+
+
+def validate(data):
+    choices = {
+        ('colors', 'source'): {'wallpaper', 'manual'},
+        ('colors', 'mode'): {'light', 'dark'},
+        ('colors', 'variant'): {'tonalspot', 'vibrant', 'expressive', 'neutral', 'fidelity', 'content', 'monochrome', 'rainbow', 'fruitsalad'},
+        ('weather', 'units'): {'metric', 'imperial'},
+        ('lockscreen', 'clockFont'): {'calligraphy', 'flex', 'growth', 'handwriting', 'inflate', 'numOverlap'},
+        ('lockscreen', 'autoLockDelay'): {0, 60, 120, 300, 600, 900, 1800},
+        ('motion', 'scheme'): {'standard', 'expressive'},
+    }
+    ranges = {('lockscreen', 'clockScale'): (0.75, 2), ('display', 'strength'): (0, 100), ('colors', 'contrast'): (-1, 1), ('shelf', 'opacity'): (0.1, 1),
+              ('shelf', 'iconSpacing'): (0, 64), ('icons', 'iconFillRatio'): (0.3, 1),
+              ('lockscreen', 'userImageRotationDuration'): (10000, 600000),
+              ('lockscreen', 'screensaverPhotoDuration'): (5000, 300000), ('typography', 'fontScale'): (0.8, 1.5),
+              ('sounds', 'volume'): (0, 1)}
+    strings = {('colors', 'seedColor'), ('icons', 'activeShape'),
+               ('lockscreen', 'userName'), ('lockscreen', 'userImage'), ('lockscreen', 'userImageShape'),
+               ('weather', 'location'), ('lockscreen', 'screensaverAlbum'), ('lockscreen', 'screensaverFolder')}
+    if not isinstance(data, dict):
+        raise ValueError('Settings must be an object')
+    shapes = {path.stem for path in (Path(__file__).resolve().parent.parent / 'assets/shapes').glob('*.svg')} - {'preview'}
+    shapes.add('circle')
+    for group, values in data.items():
+        if group not in {'colors', 'shelf', 'icons', 'lockscreen', 'display', 'quickSettings', 'notifications', 'weather', 'desktop',
+                         'motion', 'typography', 'sounds'} or not isinstance(values, dict):
+            raise ValueError('Unknown settings group')
+        for key, value in values.items():
+            pair = (group, key)
+            if pair == ('quickSettings', 'tileOrder'):
+                allowed = {'wifi','bluetooth','cast','record','night','share','mic','sound','theme','keyboard','palette','screenshot','dnd'}
+                if not isinstance(value, list) or any(not isinstance(key, str) for key in value) or len(value) != len(set(value)) or not set(value).issubset(allowed) or not value:
+                    raise ValueError('Invalid quick settings tile order')
+            elif pair == ('desktop', 'widgets'):
+                validate_widgets(value)
+            elif pair in {("colors", "workspaceColors"), ("colors", "customTheme"), ("display", "enabled"), ("notifications", "doNotDisturb"),
+                          ("motion", "reducedMotion"), ("sounds", "controls"), ("sounds", "notifications")}:
+                if not isinstance(value, bool): raise ValueError("Expected a boolean")
+            elif pair in choices:
+                if value not in choices[pair]: raise ValueError('Invalid choice')
+            elif pair in ranges:
+                low, high = ranges[pair]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+                    raise ValueError('Value outside permitted range')
+                if key in {'iconSpacing', 'userImageRotationDuration', 'screensaverPhotoDuration'} and int(value) != value:
+                    raise ValueError('Expected an integer')
+            elif pair in strings:
+                if not isinstance(value, str) or len(value) > 4096: raise ValueError('Invalid text')
+                if key == 'seedColor' and not re.fullmatch(r'#[0-9a-fA-F]{6}', value): raise ValueError('Use a six-digit hex color')
+                if key in {'activeShape', 'userImageShape'} and value not in shapes: raise ValueError('Unknown shape')
+            else:
+                raise ValueError('Unknown setting')
+    return data
+
+
+def main():
+    data = validate(json.loads(sys.argv[1]))
+    path = Path(__file__).resolve().parent.parent / 'settings.json'
+    try:
+        previous = json.loads(path.read_text()).get('motion')
+    except (OSError, ValueError, AttributeError):
+        previous = None
+    descriptor, temporary = tempfile.mkstemp(prefix='.settings-', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump(data, stream, indent=2)
+            stream.write('\n')
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    # Hyprland's window animations follow the motion scheme and reduced motion too.
+    if data.get('motion') != previous:
+        subprocess.Popen([str(path.parent / 'scripts/hypr-motion')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, IndexError) as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1)

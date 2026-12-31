@@ -1,0 +1,29 @@
+# Added to releng's packages.x86_64 by scripts/build-iso.
+# The Alvarium installer window (installer.qml) in sway.
+quickshell
+qt6-svg
+qt6-5compat
+qt6-multimedia
+qt6-wayland
+sway
+mesa
+ttf-roboto
+ttf-roboto-mono
+polkit
+# Wi-Fi and Bluetooth for the installer's first steps (Quickshell talks to
+# NetworkManager and BlueZ; releng's iwd and systemd-networkd are switched off).
+networkmanager
+bluez
+bluez-utils
+# What scripts/alvarium-install-system uses.
+pciutils
+python
+# Signing in to Tailscale from the installer (the node moves to the new system).
+tailscale
+# The Alvarium boot splash.
+plymouth
+# Compressed swap in RAM, for computers with little memory.
+zram-generator
+# The GitHub step: signing in, and downloading the newest Alvarium release.
+git
+github-cli

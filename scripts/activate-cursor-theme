@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Apply Alvarium Cursors to Hyprland, GTK and future application sessions."""
+import argparse
+import configparser
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--size', type=int, default=24)
+args = parser.parse_args()
+if not 1 <= args.size <= 256: parser.error('size must be between 1 and 256')
+home = Path.home()
+config = Path(os.environ.get('XDG_CONFIG_HOME', str(home / '.config')))
+data = Path(os.environ.get('XDG_DATA_HOME', str(home / '.local/share')))
+theme = data / 'icons/Alvarium-Cursors'
+if not (theme / 'cursors/default').is_file(): parser.exit(1, 'Install the theme with scripts/install-cursor-theme first.\n')
+backup = Path(tempfile.mkdtemp(prefix='alvarium-cursor-settings-'))
+
+def save(path, text):
+    if path.exists():
+        destination = backup / path.relative_to(home)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+for version in ('gtk-3.0', 'gtk-4.0'):
+    path = config / version / 'settings.ini'
+    settings = configparser.ConfigParser(interpolation=None)
+    settings.read(path)
+    if not settings.has_section('Settings'): settings.add_section('Settings')
+    settings.set('Settings', 'gtk-cursor-theme-name', 'Alvarium-Cursors')
+    settings.set('Settings', 'gtk-cursor-theme-size', str(args.size))
+    import io
+    output = io.StringIO()
+    settings.write(output)
+    save(path, output.getvalue())
+
+save(config / 'environment.d/50-alvarium-cursor.conf', f'XCURSOR_THEME=Alvarium-Cursors\nXCURSOR_SIZE={args.size}\n')
+# A legacy lookup path and a default theme help clients that do not read XDG settings.
+# Hyprland finds themes there too, so each variant (Alvarium-Cursors-Magic, the
+# magic pointer's) gets a link as well.
+for installed in sorted(data.glob('icons/Alvarium-Cursors*/')):
+    legacy = home / '.icons' / installed.name
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    if not legacy.exists() and not legacy.is_symlink(): legacy.symlink_to(installed, target_is_directory=True)
+save(home / '.icons/default/index.theme', '[Icon Theme]\nInherits=Alvarium-Cursors\n')
+
+hypr = config / 'hypr/hyprland.lua'
+if hypr.is_file():
+    text = hypr.read_text()
+    for name, value in [('XCURSOR_THEME', 'Alvarium-Cursors'), ('XCURSOR_SIZE', str(args.size))]:
+        replacement = f'hl.env("{name}", "{value}")'
+        pattern = r'''hl\.env\(\s*["']''' + name + r'''["']\s*,\s*["'][^"']*["']\s*\)'''
+        if re.search(pattern, text): text = re.sub(pattern, lambda match: replacement, text)
+        else: text += '\n' + replacement + '\n'
+    startup = f'     hl.exec_cmd("hyprctl setcursor Alvarium-Cursors {args.size}")'
+    pattern = r'^[ \t]*hl\.exec_cmd\("hyprctl setcursor Alvarium-Cursors [0-9]+"\)[ \t]*$'
+    if re.search(pattern, text, re.M): text = re.sub(pattern, lambda match: startup, text, flags=re.M)
+    else:
+        text, count = re.subn(r'(hl\.on\("hyprland.start", function\s*\(\)\s*\n)', lambda match: match.group(1) + startup + '\n', text, count=1)
+    if shutil.which('luac'):
+        result = subprocess.run(['luac', '-p', '-'], input=text, text=True, capture_output=True)
+        if result.returncode: parser.exit(1, f'Hyprland config validation failed: {result.stderr}\nBackup: {backup}\n')
+    save(hypr, text)
+
+if os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+    subprocess.run(['gsettings', 'set', 'org.gnome.desktop.interface', 'cursor-theme', 'Alvarium-Cursors'], check=True)
+    subprocess.run(['gsettings', 'set', 'org.gnome.desktop.interface', 'cursor-size', str(args.size)], check=True)
+    subprocess.run(['dbus-update-activation-environment', '--systemd', 'XCURSOR_THEME=Alvarium-Cursors', f'XCURSOR_SIZE={args.size}'], check=True)
+else:
+    # From a text console, before any desktop: the files above are enough for now.
+    print('No session bus (not in a desktop session yet): skipped gsettings; run this again from Hyprland to apply it everywhere.')
+if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+    subprocess.run(['hyprctl', 'reload'], check=True)
+    subprocess.run(['hyprctl', 'setcursor', 'Alvarium-Cursors', str(args.size)], check=True)
+print(f'Applied Alvarium-Cursors at {args.size}px to GTK, Hyprland, and session activation defaults.')
+print(f'Previous configuration backed up in {backup}')
+print('Reopen applications that cached their old cursor. Log out and back in to refresh every application launcher environment.')

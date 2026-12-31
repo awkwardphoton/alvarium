@@ -1,0 +1,366 @@
+{
+ "current_condition": [
+  {
+   "FeelsLikeC": "4",
+   "FeelsLikeF": "40",
+   "temp_C": "6",
+   "temp_F": "43",
+   "weatherCode": "149",
+   "weatherDesc": [
+    {
+     "value": "Smoky haze"
+    }
+   ],
+   "windspeedKmph": "4"
+  }
+ ],
+ "nearest_area": [
+  {
+   "areaName": [
+    {
+     "value": "Strand"
+    }
+   ],
+   "country": [
+    {
+     "value": "United Kingdom"
+    }
+   ]
+  }
+ ],
+ "weather": [
+  {
+   "date": "2026-11-08",
+   "maxtempC": "12",
+   "mintempC": "6",
+   "maxtempF": "54",
+   "mintempF": "42",
+   "astronomy": [
+    {
+     "sunrise": "07:06 AM",
+     "sunset": "04:21 PM"
+    }
+   ],
+   "hourly": [
+    {
+     "time": "0",
+     "tempC": "6",
+     "tempF": "42",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "1"
+    },
+    {
+     "time": "300",
+     "tempC": "6",
+     "tempF": "43",
+     "weatherCode": "149",
+     "weatherDesc": [
+      {
+       "value": "Smoky haze"
+      }
+     ],
+     "windspeedKmph": "1"
+    },
+    {
+     "time": "600",
+     "tempC": "6",
+     "tempF": "43",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "1"
+    },
+    {
+     "time": "900",
+     "tempC": "7",
+     "tempF": "45",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "3"
+    },
+    {
+     "time": "1200",
+     "tempC": "9",
+     "tempF": "48",
+     "weatherCode": "119",
+     "weatherDesc": [
+      {
+       "value": "Cloudy "
+      }
+     ],
+     "windspeedKmph": "5"
+    },
+    {
+     "time": "1500",
+     "tempC": "10",
+     "tempF": "49",
+     "weatherCode": "116",
+     "weatherDesc": [
+      {
+       "value": "Partly Cloudy "
+      }
+     ],
+     "windspeedKmph": "4"
+    },
+    {
+     "time": "1800",
+     "tempC": "8",
+     "tempF": "46",
+     "weatherCode": "113",
+     "weatherDesc": [
+      {
+       "value": "Clear "
+      }
+     ],
+     "windspeedKmph": "2"
+    },
+    {
+     "time": "2100",
+     "tempC": "7",
+     "tempF": "44",
+     "weatherCode": "113",
+     "weatherDesc": [
+      {
+       "value": "Clear "
+      }
+     ],
+     "windspeedKmph": "3"
+    }
+   ]
+  },
+  {
+   "date": "2026-11-09",
+   "maxtempC": "12",
+   "mintempC": "4",
+   "maxtempF": "53",
+   "mintempF": "39",
+   "astronomy": [
+    {
+     "sunrise": "07:08 AM",
+     "sunset": "04:20 PM"
+    }
+   ],
+   "hourly": [
+    {
+     "time": "0",
+     "tempC": "5",
+     "tempF": "42",
+     "weatherCode": "113",
+     "weatherDesc": [
+      {
+       "value": "Clear "
+      }
+     ],
+     "windspeedKmph": "2"
+    },
+    {
+     "time": "300",
+     "tempC": "4",
+     "tempF": "40",
+     "weatherCode": "116",
+     "weatherDesc": [
+      {
+       "value": "Partly Cloudy "
+      }
+     ],
+     "windspeedKmph": "3"
+    },
+    {
+     "time": "600",
+     "tempC": "4",
+     "tempF": "39",
+     "weatherCode": "116",
+     "weatherDesc": [
+      {
+       "value": "Partly Cloudy "
+      }
+     ],
+     "windspeedKmph": "5"
+    },
+    {
+     "time": "900",
+     "tempC": "6",
+     "tempF": "42",
+     "weatherCode": "116",
+     "weatherDesc": [
+      {
+       "value": "Partly Cloudy "
+      }
+     ],
+     "windspeedKmph": "5"
+    },
+    {
+     "time": "1200",
+     "tempC": "10",
+     "tempF": "49",
+     "weatherCode": "116",
+     "weatherDesc": [
+      {
+       "value": "Partly Cloudy "
+      }
+     ],
+     "windspeedKmph": "9"
+    },
+    {
+     "time": "1500",
+     "tempC": "10",
+     "tempF": "50",
+     "weatherCode": "116",
+     "weatherDesc": [
+      {
+       "value": "Partly Cloudy "
+      }
+     ],
+     "windspeedKmph": "9"
+    },
+    {
+     "time": "1800",
+     "tempC": "8",
+     "tempF": "46",
+     "weatherCode": "119",
+     "weatherDesc": [
+      {
+       "value": "Cloudy "
+      }
+     ],
+     "windspeedKmph": "9"
+    },
+    {
+     "time": "2100",
+     "tempC": "7",
+     "tempF": "44",
+     "weatherCode": "119",
+     "weatherDesc": [
+      {
+       "value": "Cloudy "
+      }
+     ],
+     "windspeedKmph": "8"
+    }
+   ]
+  },
+  {
+   "date": "2026-11-10",
+   "maxtempC": "12",
+   "mintempC": "6",
+   "maxtempF": "53",
+   "mintempF": "43",
+   "astronomy": [
+    {
+     "sunrise": "07:10 AM",
+     "sunset": "04:18 PM"
+    }
+   ],
+   "hourly": [
+    {
+     "time": "0",
+     "tempC": "6",
+     "tempF": "43",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "8"
+    },
+    {
+     "time": "300",
+     "tempC": "6",
+     "tempF": "44",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "10"
+    },
+    {
+     "time": "600",
+     "tempC": "7",
+     "tempF": "44",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "10"
+    },
+    {
+     "time": "900",
+     "tempC": "8",
+     "tempF": "47",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "13"
+    },
+    {
+     "time": "1200",
+     "tempC": "10",
+     "tempF": "50",
+     "weatherCode": "176",
+     "weatherDesc": [
+      {
+       "value": "Patchy rain nearby"
+      }
+     ],
+     "windspeedKmph": "13"
+    },
+    {
+     "time": "1500",
+     "tempC": "10",
+     "tempF": "50",
+     "weatherCode": "122",
+     "weatherDesc": [
+      {
+       "value": "Overcast "
+      }
+     ],
+     "windspeedKmph": "12"
+    },
+    {
+     "time": "1800",
+     "tempC": "9",
+     "tempF": "49",
+     "weatherCode": "296",
+     "weatherDesc": [
+      {
+       "value": "Light rain"
+      }
+     ],
+     "windspeedKmph": "11"
+    },
+    {
+     "time": "2100",
+     "tempC": "9",
+     "tempF": "49",
+     "weatherCode": "266",
+     "weatherDesc": [
+      {
+       "value": "Light drizzle"
+      }
+     ],
+     "windspeedKmph": "11"
+    }
+   ]
+  }
+ ]
+}

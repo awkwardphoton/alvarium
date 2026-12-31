@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Reads Kids Space aloud: each line on stdin is spoken, cutting off the one
+before, so moving quickly through tiles only says where you land.
+
+Uses Piper (natural voices) when it and a voice are installed, otherwise
+espeak-ng. Speech is cached as WAV files, so names said once play
+instantly after that. Prints {"engine": ...} first, "" when there is none.
+
+    kids-say            speak lines from stdin
+    kids-say --check    print the engine and exit
+
+The voice is en_US-hfc_female-medium (scripts/install-kids-voice puts it in
+/usr/share/piper-voices for every account). ALVARIUM_KIDS_VOICE picks another
+.onnx; without either, the first English voice found in ~/.local/share/piper
+or /usr/share/piper-voices. ALVARIUM_KIDS_SPEECH_CACHE moves the cache.
+"""
+import hashlib
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+HOME = Path.home()
+# ALVARIUM_KIDS_VOICE_DIRS (colon-separated) replaces these, for tests.
+VOICE_FOLDERS = ([Path(folder) for folder in os.environ['ALVARIUM_KIDS_VOICE_DIRS'].split(':') if folder]
+                 if 'ALVARIUM_KIDS_VOICE_DIRS' in os.environ else
+                 [HOME / '.local/share/piper', HOME / '.local/share/piper/voices',
+                  Path('/usr/share/piper-voices'), Path('/usr/share/piper'), Path('/opt/piper')])
+VOICE = 'en_US-hfc_female-medium'
+
+
+def piper_voice():
+    chosen = os.environ.get('ALVARIUM_KIDS_VOICE')
+    if chosen:
+        return Path(chosen) if Path(chosen).is_file() else None
+    voices = sorted({path for folder in VOICE_FOLDERS if folder.is_dir() for path in folder.rglob('*.onnx')})
+    for prefix in (VOICE + '.onnx', 'en_GB', 'en_'):
+        for voice in voices:
+            if voice.name.startswith(prefix):
+                return voice
+    return voices[0] if voices else None
+
+
+def wrote(output):
+    if not output.is_file() or output.stat().st_size == 0:
+        raise subprocess.SubprocessError('no audio was written')
+
+
+def engines():
+    """Each installed engine's name and a function that writes text to a
+    WAV file, best first."""
+    voice = piper_voice()
+    for command in ('piper', 'piper-tts'):
+        piper = shutil.which(command)
+        if piper and voice:
+            def synthesise(text, output, piper=piper):
+                subprocess.run([piper, '-m', str(voice), '-f', str(output)], input=text, text=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True)
+                wrote(output)
+            yield 'piper:' + voice.stem, synthesise
+    espeak = shutil.which('espeak-ng')
+    if espeak:
+        def synthesise(text, output):
+            # A little slower than usual, for a young listener.
+            subprocess.run([espeak, '-v', 'en-gb', '-s', '145', '-w', str(output), text],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True)
+            wrote(output)
+        yield 'espeak-ng', synthesise
+
+
+def find_engine(folder):
+    """The first engine that really speaks: an older Piper can't read a
+    newer voice, for one. Each says "Hello" once to find out, cached like
+    everything else."""
+    for name, synthesise in engines():
+        if make(name, synthesise, 'Hello', folder):
+            return name, synthesise
+    return '', None
+
+
+def make(engine, synthesise, text, folder):
+    """The WAV file for text, made once and kept; None if it can't be made."""
+    output = folder / (hashlib.sha1((engine + '\n' + text).encode()).hexdigest() + '.wav')
+    if output.exists():
+        return output
+    partial = output.with_suffix('.part.wav')
+    try:
+        synthesise(text, partial)
+        partial.replace(output)
+        return output
+    except (OSError, subprocess.SubprocessError) as error:
+        print('kids-say: ' + engine + ' could not say ' + json.dumps(text) + ': ' + str(error), file=sys.stderr, flush=True)
+        return None
+
+
+def player():
+    for command in (['pw-play'], ['paplay'], ['aplay', '-q']):
+        if shutil.which(command[0]):
+            return command
+    return None
+
+
+def cache_folder():
+    configured = os.environ.get('ALVARIUM_KIDS_SPEECH_CACHE')
+    base = Path(configured) if configured else Path(os.environ.get('XDG_CACHE_HOME') or HOME / '.cache') / 'alvarium-kids/speech'
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def main(argv):
+    folder = cache_folder()
+    engine, synthesise = find_engine(folder)
+    print(json.dumps({'engine': engine}), flush=True)
+    if '--check' in argv:
+        return 0
+    play = player()
+    lines = queue.Queue()
+
+    def read():
+        for line in sys.stdin:
+            lines.put(line.strip())
+        lines.put(None)
+    threading.Thread(target=read, daemon=True).start()
+
+    playing = None
+    while True:
+        text = lines.get()
+        # Only the newest line matters.
+        while text is not None and not lines.empty():
+            text = lines.get()
+        if playing and playing.poll() is None:
+            playing.terminate()
+        if text is None:
+            return 0
+        if not text or not synthesise or not play:
+            continue
+        output = make(engine, synthesise, text, folder)
+        if not output:
+            continue
+        # Something newer arrived while this one was being made.
+        if not lines.empty():
+            continue
+        playing = subprocess.Popen(play + [str(output)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

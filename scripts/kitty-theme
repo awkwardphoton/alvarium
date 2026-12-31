@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Render the current shell color roles into Kitty's included theme."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def render(scheme):
+    def role(name):
+        value = scheme[name]
+        if not re.fullmatch(r'#[0-9a-fA-F]{6}', value):
+            raise ValueError('Invalid color role: ' + name)
+        return value
+    roles = {
+        'background': 'surface', 'foreground': 'on_surface',
+        'cursor': 'primary', 'cursor_text_color': 'on_primary',
+        'selection_background': 'secondary_container', 'selection_foreground': 'on_secondary_container',
+        'active_border_color': 'primary', 'inactive_border_color': 'outline_variant',
+        'bell_border_color': 'error', 'url_color': 'primary',
+        'active_tab_background': 'primary', 'active_tab_foreground': 'on_primary',
+        'inactive_tab_background': 'surface_container', 'inactive_tab_foreground': 'on_surface_variant',
+        'tab_bar_background': 'surface', 'tab_bar_margin_color': 'surface',
+        'color0': 'surface_container_highest', 'color7': 'on_surface_variant',
+        'color8': 'outline', 'color15': 'on_surface',
+        'color1': 'error', 'color9': 'error',
+        'color4': 'primary', 'color12': 'primary',
+        'color5': 'tertiary', 'color13': 'tertiary',
+    }
+    result = ['# Generated from Alvarium Colors; edit scripts/kitty-theme to change role mappings.']
+    result += [key + ' ' + role(value) for key, value in roles.items()]
+    # Keep green/yellow/cyan semantically distinct for terminal programs.
+    semantic = {'color2': '#9bd880' if scheme.get('is_dark') else '#386a20',
+                'color3': '#edc26a' if scheme.get('is_dark') else '#795900',
+                'color6': '#80d5d4' if scheme.get('is_dark') else '#006a6a'}
+    for key, value in semantic.items():
+        result += [key + ' ' + value, 'color' + str(int(key[5:]) + 8) + ' ' + value]
+    return '\n'.join(result) + '\n'
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--scheme', help='JSON of the active shell scheme')
+    parser.add_argument('--no-reload', action='store_true')
+    args = parser.parse_args()
+    if args.scheme:
+        scheme = json.loads(args.scheme)
+    else:
+        settings = json.loads((ROOT / 'settings.json').read_text()) if (ROOT / 'settings.json').exists() else {}
+        palette = json.loads((ROOT / '.cache/dynamic-colors.json').read_text())
+        scheme = palette['schemes'][settings.get('colors', {}).get('mode', 'light')]
+    output = ROOT / 'integrations/kitty/colors.conf'
+    text = render(scheme)
+    if output.exists() and output.read_text() == text:
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix('.tmp')
+    temporary.write_text(text)
+    temporary.replace(output)
+    if not args.no_reload:
+        result = subprocess.run(['pgrep', '-x', 'kitty'], capture_output=True, text=True)
+        for pid in result.stdout.split():
+            try:
+                os.kill(int(pid), signal.SIGUSR1)
+            except ProcessLookupError:
+                pass
+
+
+if __name__ == '__main__':
+    main()

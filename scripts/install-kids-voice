@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Installs Kids Space's voice for every account (a child's included):
+# Piper's en_US-hfc_female-medium in /usr/share/piper-voices, and Piper
+# itself from PyPI in /opt/alvarium-piper, linked as /usr/local/bin/piper.
+#
+#   sudo scripts/install-kids-voice
+#
+# The voice was made with Piper 1.5 and needs a Piper at least that new;
+# the AUR's piper-tts-bin (2023) can't read it. Rerun after a Python
+# upgrade to rebuild Piper's environment. Until it's installed,
+# scripts/kids-say uses espeak-ng instead.
+set -euo pipefail
+voice=en_US-hfc_female-medium
+source_url="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/hfc_female/medium"
+# The model's SHA-256, as published by the voice repository.
+model_sha256=5b3d6e36a33a1eb0e50b54900c229127e3059400885eb5e8f128ff04b31cd73c
+piper_version=1.8.0
+voices=/usr/share/piper-voices
+piper_home=/opt/alvarium-piper
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Run with sudo: sudo $0" >&2
+    exit 1
+fi
+staging="$(mktemp -d)"
+trap 'rm -rf -- "$staging"' EXIT
+
+if [[ "$("$piper_home/bin/pip" show piper-tts 2>/dev/null | sed -n 's/^Version: //p')" != "$piper_version" ]] \
+    || ! "$piper_home/bin/python" -c 'import piper' 2>/dev/null; then
+    echo "Installing Piper $piper_version"
+    rm -rf -- "$piper_home"
+    python3 -m venv "$piper_home"
+    "$piper_home/bin/pip" install --quiet --disable-pip-version-check "piper-tts==$piper_version"
+    chmod -R go+rX,go-w "$piper_home"
+fi
+ln -sfn "$piper_home/bin/piper" /usr/local/bin/piper
+
+if ! echo "$model_sha256  $voices/$voice.onnx" | sha256sum --check --quiet 2>/dev/null; then
+    echo "Downloading the $voice voice (about 63 MB)"
+    curl -fL --progress-bar -o "$staging/$voice.onnx" "$source_url/$voice.onnx"
+    curl -fsSL -o "$staging/$voice.onnx.json" "$source_url/$voice.onnx.json"
+    echo "$model_sha256  $staging/$voice.onnx" | sha256sum --check --quiet
+    install -d -m 755 "$voices"
+    install -o root -g root -m 644 "$staging/$voice.onnx" "$staging/$voice.onnx.json" "$voices/"
+fi
+
+echo "Checking the voice"
+echo "Hello" | /usr/local/bin/piper -m "$voices/$voice.onnx" -f "$staging/check.wav" >/dev/null 2>&1
+test -s "$staging/check.wav"
+echo "Done. Kids Space speaks with $voice the next time it starts."
+if pacman -Q piper-tts-bin >/dev/null 2>&1; then
+    echo "The AUR's piper-tts-bin isn't needed any more: sudo pacman -R piper-tts-bin piper-tts-bin-debug"
+fi
