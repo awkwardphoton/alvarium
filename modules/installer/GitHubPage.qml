@@ -38,7 +38,9 @@ ScrollPage {
         installer.githubSignedIn = signedIn;
         if (signedIn) phase = "done";
     }
-    onVisibleChanged: if (visible) { whoami.running = true; if (releases === null && !releaseList.running) listReleases(); }
+    // Listed each time the step opens until GitHub answers, so connecting on the
+    // Internet step and coming back finds the releases.
+    onVisibleChanged: if (visible) { whoami.running = true; if ((releases === null || releaseList.failed) && !releaseList.running) listReleases(); }
 
     function listReleases() {
         releases = null;
@@ -203,6 +205,14 @@ ScrollPage {
             checked: !root.fetching && !root.installer.githubRelease
             onChosen: root.choose("")
         }
+    }
+    UI.Button {
+        objectName: "installerReleasesRetry"
+        visible: releaseList.failed && !releaseList.running
+        variant: "text"
+        symbol: "refresh"
+        text: "Try again"
+        onClicked: root.listReleases()
     }
     UI.TypeText {
         Layout.fillWidth: true
