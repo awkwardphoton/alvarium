@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Make an Alvarium release: a tag v1.0, v1.1, ... on main, named after a plant
-in alphabetical order ("Alvarium 1.0 · Agapanthus", "Alvarium 1.1 · Begonia"), and a
-GitHub release with that version's CHANGELOG.md notes and the install ISO.
+in alphabetical order ("Alvarium 1.0 · Agapanthus", "Alvarium 1.1 · Begonia"),
+and a GitHub release with that version's CHANGELOG.md notes.
 
-  scripts/release next [--major]     print the next version, tag and title
-  scripts/release tag [--major]      check main and CHANGELOG.md, then make the tag here
-  sudo scripts/build-iso             build the ISO from the tag (it records the tag)
-  scripts/release publish [--iso F]  push the tag and create the GitHub release
-                                     (F defaults to the newest iso/out/*.iso)
+  scripts/release next [--major]   print the next version, tag and title
+  scripts/release tag [--major]    check main and CHANGELOG.md, then make the tag here
+  scripts/release publish          push the tag and create the GitHub release
 
 Add --dry-run to tag or publish to print what would happen. CHANGELOG.md needs
 a section for the version before tagging, headed like the title:
 
   ## Alvarium 1.1 · Begonia
+
+A release is only the tag and its notes: the install ISO isn't part of it.
+The ISO is built on its own (sudo scripts/build-iso) and only rebuilt when the
+installer itself changes; it lists the releases on GitHub and downloads the
+one you pick, with that release's wallpaper.
 
 The release counts up from v1.0: --major starts the next major version
 (v2.0). The plant comes from the number of releases so far, so names never
@@ -94,7 +97,7 @@ def command_tag(args):
     say(f'tag {git("rev-parse", "--short", "HEAD")} as {tag} "{title}"', args.dry_run)
     if not args.dry_run:
         git('tag', '--annotate', tag, '--message', title)
-        print(f'Next: sudo scripts/build-iso, then scripts/release publish')
+        print('Next: scripts/release publish')
 
 
 def command_publish(args):
@@ -106,36 +109,22 @@ def command_publish(args):
     body = notes(title)
     if body is None:
         sys.exit(f'release: CHANGELOG.md has no "## {title}" section')
-    iso = Path(args.iso) if args.iso else max((ROOT / 'iso/out').glob('*.iso'), key=lambda path: path.stat().st_mtime,
-                                              default=None)
-    if not iso or not iso.is_file():
-        sys.exit('release: no ISO; build one with sudo scripts/build-iso, or pass --iso FILE')
-    # Built from this tag, so its installer knows which release it is.
-    if iso.stat().st_mtime < float(git('log', '-1', '--format=%ct', tag)):
-        sys.exit(f'release: {iso.name} is older than {tag}; rebuild it from the tag')
-    asset = f'alvarium-{tag[1:]}-x86_64.iso'
     say(f'push {tag} to origin', args.dry_run)
-    say(f'create the GitHub release "{title}" with {len(body.splitlines())} lines of notes and {iso.name} as {asset}',
-        args.dry_run)
+    say(f'create the GitHub release "{title}" with {len(body.splitlines())} lines of notes', args.dry_run)
     if args.dry_run:
         return
     subprocess.run(['git', '-C', str(ROOT), 'push', 'origin', f'refs/tags/{tag}'], check=True)
     notes_file = ROOT / '.cache' / f'release-{tag}.md'
     notes_file.parent.mkdir(exist_ok=True)
     notes_file.write_text(body + '\n')
-    # gh names the asset after the file it is given: a link with the release's name.
-    link = notes_file.parent / asset
-    link.unlink(missing_ok=True)
-    link.symlink_to(iso.resolve())
-    subprocess.run(['gh', 'release', 'create', tag, '--verify-tag', '--title', title, '--notes-file', str(notes_file),
-                    str(link)], cwd=ROOT, check=True)
+    subprocess.run(['gh', 'release', 'create', tag, '--verify-tag', '--latest', '--title', title,
+                    '--notes-file', str(notes_file)], cwd=ROOT, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=['next', 'tag', 'publish'])
     parser.add_argument('--major', action='store_true', help='start the next major version')
-    parser.add_argument('--iso', help='publish: the ISO to attach')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     if args.command == 'next':

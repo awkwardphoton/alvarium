@@ -24,8 +24,10 @@ git clone https://github.com/awkwardphoton/alvarium.git ~/.config/alvarium
 ~/.config/alvarium/install.sh
 ```
 
-Or install a whole new system from the Alvarium ISO, attached to each
-[release](https://github.com/awkwardphoton/alvarium/releases). If you copy
+Or install a whole new system from the Alvarium install ISO (`sudo
+scripts/build-iso`). It lists the
+[releases](https://github.com/awkwardphoton/alvarium/releases) on GitHub and
+installs the one you pick, with that release's wallpaper. If you copy
 `install.sh` to the new computer on its own instead (a USB stick, say), running
 it clones Alvarium to `~/.config/alvarium` first; set `ALVARIUM_DIR` to put it
 elsewhere, or `ALVARIUM_REPO` to clone from somewhere else.
