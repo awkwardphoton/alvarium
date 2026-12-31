@@ -17,7 +17,8 @@ disk or this computer's boot: the VM gets its own disk image beside the ISO.
                                           install scripts, not the ISO's
 
 ISO defaults to the newest iso/out/alvarium-*.iso. The VM disk, its UEFI
-variables and the screenshots go in iso/out/vm/. The install test needs
+variables and the screenshots go in iso/out/vm/. ALVARIUM_VM_DIR puts both
+somewhere else (the VM launcher, scripts/install-vm-launcher, uses its own). The install test needs
 internet in the VM (QEMU's user networking) and takes a while: it
 downloads every package. ALVARIUM_VM_MEMORY=4G gives the VM less memory
 (default 6G), like an older laptop.
@@ -36,7 +37,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / 'iso/out'
+OUT = Path(os.environ['ALVARIUM_VM_DIR']).expanduser() if os.environ.get('ALVARIUM_VM_DIR') else ROOT / 'iso/out'
 VM = OUT / 'vm'
 OVMF_CODE = Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd')
 OVMF_VARS = Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd')
@@ -51,7 +52,7 @@ TEST_ROOT_PASSWORD = 'alvarium-root-test'
 def newest_iso():
     isos = sorted(OUT.glob('alvarium-*.iso'), key=lambda path: path.stat().st_mtime)
     if not isos:
-        sys.exit('No ISO in iso/out. Build one with: sudo scripts/build-iso')
+        sys.exit(f'No alvarium-*.iso in {OUT}. Build one with: sudo scripts/build-iso')
     return isos[-1]
 
 

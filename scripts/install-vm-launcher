@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Adds "Alvarium VM" to your app launcher: try the install ISO in a QEMU
+# window, the way it boots from a USB stick, without touching a real disk or
+# this computer's boot.
+#
+#   scripts/install-vm-launcher [--iso FILE]   install or update the launcher
+#                                              (--iso also copies an ISO in)
+#   scripts/install-vm-launcher --uninstall    remove the launcher (keeps the VM folder)
+#
+# Everything lives in ~/.local/share/alvarium-vm (or $ALVARIUM_VM_DIR), apart
+# from the app entry: a copy of scripts/test-iso, the ISOs you put there (the
+# newest alvarium-*.iso boots), and vm/ with the VM's 80 GB disk (it only
+# takes the space it uses) and UEFI variables. It doesn't depend on this
+# checkout once installed.
+#
+# The entry opens the newest ISO. Its other actions (right-click it) boot the
+# disk the VM installed to, or start again with a blank disk.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+dir="${ALVARIUM_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/alvarium-vm}"
+dir="$(realpath -m -- "$dir")"
+entry="$(realpath -m -- "${XDG_DATA_HOME:-$HOME/.local/share}/applications/alvarium-vm.desktop")"
+iso=""
+case "${1:-}" in
+    --uninstall)
+        rm -f "$entry" "$dir/alvarium-vm" "$dir/test-iso" "$dir/icon.svg"
+        printf 'Removed the Alvarium VM launcher. The VM folder stays: %s\n' "$dir"
+        exit 0 ;;
+    --iso) iso="${2:?--iso needs a file}" ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    "") ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+esac
+(( EUID != 0 )) || { echo "Run this as yourself, not root." >&2; exit 1; }
+for tool in qemu-system-x86_64 qemu-img; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install it with: sudo pacman -S --needed qemu-desktop edk2-ovmf" >&2; exit 1; }
+done
+[[ -f /usr/share/edk2/x64/OVMF_CODE.4m.fd ]] || { echo "Missing UEFI firmware. Install it with: sudo pacman -S --needed edk2-ovmf" >&2; exit 1; }
+
+mkdir -p "$dir" "$(dirname "$entry")"
+install -m 755 "$root/scripts/test-iso" "$dir/test-iso"
+install -m 644 "$root/assets/icons/alvarium-owl.svg" "$dir/icon.svg"
+if [[ -n "$iso" ]]; then
+    name="$(basename -- "$iso")"
+    [[ "$name" == alvarium-*.iso ]] || name="alvarium-$name"
+    printf 'Copying %s to %s\n' "$iso" "$dir/$name"
+    cp -- "$iso" "$dir/$name"
+fi
+
+cat > "$dir/alvarium-vm" <<'LAUNCHER'
+#!/usr/bin/env bash
+# Alvarium VM: alvarium-vm [iso|disk|fresh]. Written by scripts/install-vm-launcher.
+set -uo pipefail
+dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+log="$dir/launcher.log"
+tell() { notify-send --app-name="Alvarium VM" --icon="$dir/icon.svg" "Alvarium VM" "$1" 2>/dev/null || printf '%s\n' "$1" >&2; }
+case "${1:-iso}" in
+    disk) arguments=(--disk) ;;
+    fresh) arguments=(--fresh) ;;
+    iso) arguments=() ;;
+    *) echo "usage: alvarium-vm [iso|disk|fresh]" >&2; exit 1 ;;
+esac
+if [[ "${1:-iso}" != disk ]] && ! compgen -G "$dir/alvarium-*.iso" >/dev/null; then
+    tell "No ISO yet. Put an alvarium-*.iso in $dir, or run scripts/install-vm-launcher --iso FILE."
+    exit 1
+fi
+printf '\n== %s alvarium-vm %s\n' "$(date '+%F %T')" "${1:-iso}" >> "$log"
+if ! ALVARIUM_VM_DIR="$dir" python3 "$dir/test-iso" "${arguments[@]}" >> "$log" 2>&1; then
+    tell "The VM stopped with an error: $(tail -n 1 "$log")"
+    exit 1
+fi
+LAUNCHER
+chmod 755 "$dir/alvarium-vm"
+
+cat > "$entry" <<ENTRY
+[Desktop Entry]
+Type=Application
+Name=Alvarium VM
+GenericName=Virtual machine
+Comment=Try the Alvarium install ISO in a virtual machine
+Icon=$dir/icon.svg
+Exec="$dir/alvarium-vm" iso
+Terminal=false
+Categories=System;Emulator;
+Keywords=alvarium;iso;installer;qemu;vm;
+Actions=disk;fresh;
+
+[Desktop Action disk]
+Name=Boot the installed disk
+Exec="$dir/alvarium-vm" disk
+
+[Desktop Action fresh]
+Name=Start again with a blank disk
+Exec="$dir/alvarium-vm" fresh
+ENTRY
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$(dirname "$entry")" || true
+
+printf 'Installed "Alvarium VM" in your app launcher.\n'
+printf 'VM folder: %s\n' "$dir"
+compgen -G "$dir/alvarium-*.iso" >/dev/null || printf 'Put an ISO there (or use --iso FILE) before starting it.\n'
