@@ -157,6 +157,25 @@ class Defaults(unittest.TestCase):
         self.assertIn('local fileManager = "/opt/alvarium/scripts/file-explorer"', text)
 
 
+class Environments(unittest.TestCase):
+    def test_the_iso_copy_can_be_used(self):
+        # mkarchiso leaves the copy's bin/pip without its executable bit.
+        with tempfile.TemporaryDirectory() as home:
+            target = Path(home) / '.venv-colors'
+            (target / 'bin').mkdir(parents=True)
+            (target / 'bin/python').symlink_to('/bin/echo')
+            (target / 'bin/pip').write_text('#!/gone/bin/python\n')
+            ran = []
+
+            class Job:
+                class paths:
+                    venvs = Path(home)
+                run = staticmethod(lambda command: ran.append(subprocess.run(command, check=True)))
+
+            install.venv(Job, 'colors')
+            self.assertEqual(len(ran), 1)
+
+
 class Keyboard(unittest.TestCase):
     def test_hypr_config_takes_the_chosen_layout(self):
         text = install.generated_hypr_config(install_system.xkb('gr'))

@@ -284,7 +284,9 @@ def venv(job, key):
     target = job.paths.venvs / directory
     if not (target / 'bin/python').exists():
         job.run([sys.executable, '-m', 'venv', target])
-    job.run([target / 'bin/pip', 'install', '--disable-pip-version-check', '-r', ROOT / requirements])
+    # Not bin/pip: the ISO's copy of the colors environment was made somewhere
+    # else, so its scripts aren't executable and name a Python that is gone.
+    job.run([target / 'bin/python', '-m', 'pip', 'install', '--disable-pip-version-check', '-r', ROOT / requirements])
 
 
 def generated_hypr_config(keyboard=None):
