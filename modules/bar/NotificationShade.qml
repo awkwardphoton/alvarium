@@ -19,8 +19,9 @@ PanelWindow {
     readonly property real maximumShadeHeight: Math.max(1,root.height-shadeTop-Units.shelfHeight-barGap)
     readonly property real naturalShadeHeight: Units.dp(16)*3+footer.implicitHeight
         +(mediaCard.visible ? mediaCard.implicitHeight+bodyLayout.spacing : 0)
+        +(liveCards.visible ? liveCards.implicitHeight+bodyLayout.spacing : 0)
         +(notificationSummary.visible ? notificationSummary.implicitHeight+bodyLayout.spacing : 0)
-        +Math.max(history.count===0 ? Units.dp(96) : 0,notificationRows.implicitHeight)
+        +Math.max(history.count===0 && !liveCards.visible ? Units.dp(96) : 0,notificationRows.implicitHeight)
     readonly property real shadeHeight: surface.height
     readonly property bool cardsExpanding: {
         for(let i=0;i<history.count;i++) if(history.itemAtIndex(i)?.expansionAnimating) return true;
@@ -211,6 +212,22 @@ PanelWindow {
             anchors.bottom: footer.top
             anchors.margins: Units.dp(16)
             spacing: Spacing.space200
+            // What's in progress stays above everything that has happened.
+            Column {
+                id: liveCards
+                Layout.fillWidth: true
+                Layout.preferredHeight: implicitHeight
+                visible: LiveNotifications.cardIds.length > 0
+                spacing: Units.dp(8)
+                Repeater {
+                    model: ScriptModel { values: LiveNotifications.cardIds }
+                    delegate: LiveCard {
+                        required property string modelData
+                        liveId: modelData
+                        width: liveCards.width
+                    }
+                }
+            }
             SwipeMediaCard {
                 id: mediaCard
                 Layout.fillWidth: true
@@ -228,7 +245,7 @@ PanelWindow {
                 Layout.fillHeight: true
                 Column {
                     anchors.centerIn: parent
-                    visible: history.count === 0
+                    visible: history.count === 0 && !liveCards.visible
                     spacing: Units.dp(12)
                     UI.MaterialIcon {
                         anchors.horizontalCenter: parent.horizontalCenter

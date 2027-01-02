@@ -53,3 +53,4 @@ singleton MuseCall 1.0 MuseCall.qml
 singleton MuseAvatar 1.0 MuseAvatar.qml
 singleton MuseChat 1.0 MuseChat.qml
 singleton Lyrics 1.0 Lyrics.qml
+singleton LiveNotifications 1.0 LiveNotifications.qml

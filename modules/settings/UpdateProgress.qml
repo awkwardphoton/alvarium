@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import "../.."
 import "../../components" as UI
+import "../../LiveNotifications.js" as Live
 
 // An update's progress from its state file: its steps, the latest log line
 // while it runs, then how it went and anything left to do.
@@ -15,7 +16,10 @@ ColumnLayout {
     UI.Progress {
         Layout.fillWidth: true
         style: "linear"
-        behaviour: "indeterminate"
+        // The same progress the live notification shows.
+        readonly property var bar: Live.progress(root.update.progress)
+        behaviour: (bar?.value ?? -1) >= 0 ? "determinate" : "indeterminate"
+        value: Math.max(0, bar?.value ?? 0)
         visible: opacity > 0
         opacity: root.running ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: Motion.fallback("fast", "effects", Motion.scheme).duration } }

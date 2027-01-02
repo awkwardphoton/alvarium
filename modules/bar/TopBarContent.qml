@@ -108,6 +108,23 @@ Item {
             height: parent.height
             spacing: 0
 
+            // What's in progress: a system update, say (LiveNotifications).
+            Row {
+                anchors.verticalCenter: parent.verticalCenter
+                rightPadding: liveChips.count > 0 ? Units.traySpacing : 0
+                spacing: Units.traySpacing
+                Repeater {
+                    id: liveChips
+                    model: ScriptModel { values: LiveNotifications.chipIds.slice(0, 3) }
+                    delegate: LiveChip {
+                        required property string modelData
+                        liveId: modelData
+                        filledBar: root.effectiveFilled
+                        onClicked: notificationShade.toggle()
+                    }
+                }
+            }
+
             MusicChip {
                 id: musicChip
                 filledBar: root.effectiveFilled

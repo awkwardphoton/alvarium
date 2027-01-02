@@ -20,6 +20,7 @@ Typical flows:
 - Mod+Tab → `scripts/desks-overview` → `modules/bar/DesksOverview.qml` → desk cards with live window thumbnails (Hyprland workspaces); focus, drag to another desk, close, new desk.
 - Display settings → `modules/settings/DisplayMonitors.qml` / `DisplayMonitorCard.qml` → `scripts/display` (`hyprctl eval hl.monitor(...)` live; kept settings in `~/.local/state/alvarium/monitors.json` → `~/.config/hypr/alvarium-monitors.lua`, loaded at the end of the Hyprland config). Changes revert after 15 s unless kept.
 - System update (opens from the System page; `parent:"system"` keeps it out of the sidebar) → `modules/settings/UpdatePage.qml` / `UpdateService.qml` → `scripts/alvarium-update` (`system-status`, `alvarium-status`, `start system|alvarium TAG`; pacman via pkexec, AUR in a terminal, Alvarium releases through gh) → progress in `~/.local/state/alvarium/update-{system,alvarium}.json`. Tests: `scripts/tests/test_alvarium_update.py`, `run-update-page-runtime` (fixture: `update_fixture.py`).
+- Live notifications → anything in progress (`scripts/live-notification`, `scripts/alvarium_live.py`) → `live` IPC → `LiveNotifications.qml` → chip in the top bar and card in the shade, then an ordinary notification. The system update is the first sender. See `docs/LIVE-NOTIFICATIONS.md`.
 - Screen sleep → `IdleControl.qml` (settings `idle.screenOffDelay`; no idle daemon) → Hyprland DPMS off/on; `modules/lock/LockScreen.qml` locks after `lockscreen.autoLockDelay`. Mod+Shift+A → `idle toggleKeepAwake` IPC pauses both; shown by the Quick Settings tile, `modules/bar/KeepAwakeIndicator.qml` and a snackbar.
 - Mod+Shift+P → `scripts/capture-toolbar` → `modules/bar/CaptureToolbar.qml` → `scripts/screenshot` / `ScreenRecording.qml`.
 
@@ -64,7 +65,7 @@ The lowercase `.qml` files at the root are Quickshell entry points. Installed `.
 | `assets/` | Fonts, icons, images, shapes and cursors. |
 | `tests/` | Shell-level QML tests. |
 | `artifacts/` | Local screenshots and logs written by tests and captures (gitignored). |
-| `docs/` | `ALVARIUM-WHITE-PAPER.md`. |
+| `docs/` | `ALVARIUM-WHITE-PAPER.md`, `LIVE-NOTIFICATIONS.md`. |
 
 ## Not in git
 
