@@ -35,6 +35,6 @@ assets/fonts/weather/*.ttf
 /files-preferences.ini
 /music-preferences.ini
 
-# Alvarium install ISO builds and test disks (scripts/build-iso, scripts/test-iso)
+# Alvarium install ISO builds (scripts/build-iso)
 /iso/out/
 /artifacts/
