@@ -17,7 +17,7 @@ output="$(env "${fixture[@]}" PATH="$world/world/bin:$PATH" HOME="$world/home" \
     timeout -k 2 60 quickshell -p "$test_file" 2>&1 || true)"
 if ! grep -q UPDATE_PAGE_RUNTIME_PASS <<<"$output" || grep -q UPDATE_PAGE_RUNTIME_FAIL <<<"$output"; then
     grep -E "UPDATE|ERROR|caused by|qml:|Failed" <<<"$output" >&2 || true
-    ls "$world/world/state" >&2; tail -5 "$world/world/state/"*.log >&2 || true
+    ls "$world/world/state" >&2; tail -n 5 "$world/world/state/"*.log >&2 || true
     echo "update page runtime: FAIL" >&2
     exit 1
 fi
