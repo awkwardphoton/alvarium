@@ -8,6 +8,10 @@ on:
   push:
     branches: [claude/project-thread-mrewzb]
 
+concurrency:
+  group: iso-test-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: ubuntu-latest
@@ -36,7 +40,7 @@ jobs:
         run: |
           docker run --rm --privileged --device /dev/kvm -v "$PWD:/alvarium" -w /alvarium archlinux:latest bash -c '
             set -e
-            pacman -Syu --noconfirm --needed archiso librsvg git python python-pillow qemu-base qemu-hw-display-virtio-vga edk2-ovmf file libarchive
+            pacman -Syu --noconfirm --needed archiso librsvg gcc git python python-pillow qemu-base qemu-hw-display-virtio-vga edk2-ovmf file libarchive
             git config --global --add safe.directory /alvarium
             scripts/build-iso >/tmp/build.log 2>&1 || { tail -60 /tmp/build.log; exit 1; }
             tail -3 /tmp/build.log

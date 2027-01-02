@@ -8,7 +8,7 @@
 # Bluetooth, Wi-Fi, a disk, your account and options, then
 # scripts/alvarium-install-system installs Arch with Alvarium on that disk.
 #
-# Needs root (mkarchiso does) and the archiso and librsvg packages. It writes
+# Needs root (mkarchiso does) and the archiso, librsvg and gcc packages. It writes
 # only in the work directory (default /var/tmp/alvarium-iso) and the output
 # directory (default iso/out); nothing about this computer's boot or disks
 # changes. The copy holds this checkout's tracked files as they are on disk,
@@ -34,8 +34,8 @@ if (( EUID != 0 )); then
     echo "mkarchiso needs root: sudo $0 $*" >&2
     exit 1
 fi
-for tool in mkarchiso rsvg-convert git python3; do
-    command -v "$tool" >/dev/null || { echo "Missing $tool. Install it first: pacman -S --needed archiso librsvg git python" >&2; exit 1; }
+for tool in mkarchiso rsvg-convert git python3 g++; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install it first: pacman -S --needed archiso librsvg git python gcc" >&2; exit 1; }
 done
 releng=/usr/share/archiso/configs/releng
 [[ -d "$releng" ]] || { echo "No releng profile at $releng (is archiso installed?)" >&2; exit 1; }

@@ -22,6 +22,7 @@ PACKAGES = [
     ('qt6-multimedia', 'core', 'Sounds, video and the camera'),
     ('qt6-5compat', 'core', 'Graphical effects'),
     ('python', 'core', 'Helper scripts'),
+    ('gcc', 'core', 'Building the wallpaper colors helper (material-color-utilities)'),
     ('python-pillow', 'core', 'Images, cursors and screenshots'),
     ('python-gobject', 'core', 'Media and device helpers'),
     ('pipewire', 'core', 'Audio'),
