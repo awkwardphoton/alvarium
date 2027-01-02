@@ -72,8 +72,9 @@ class AlvariumStatus(unittest.TestCase):
         self.assertEqual([release['tag'] for release in newer], ['ivy', 'juniper'])
         self.assertIn('System update in Settings', newer[0]['notes'])
         self.assertIn('**Muse** calls', newer[1]['notes'])
-        # The release you already run needs no changelog.
-        self.assertEqual(status['releases'][0]['notes'], '')
+        # Older releases can be chosen too, so every release has its notes.
+        self.assertEqual([release['older'] for release in status['releases']], [False, False, False])
+        self.assertIn('The first release', status['releases'][0]['notes'])
         # Public releases are read without gh or a sign-in.
         self.assertFalse(status['signedIn'])
         self.assertNotIn('release', self.world.log('gh.log'))
@@ -154,6 +155,17 @@ class AlvariumUpdate(unittest.TestCase):
         self.assertIn('alvarium-install run --plan {"venvs": [], "launchers": true}', installed)
         self.assertTrue(installed.strip().endswith('reloaded'))
         self.assertEqual(self.world.status()['current'], 'ivy')
+
+    def test_goes_back_to_an_older_release(self):
+        self.world.run('run', 'alvarium', 'juniper')
+        status = self.world.status()
+        self.assertEqual([release['tag'] for release in status['releases'] if release['older']], ['fern', 'ivy'])
+        self.assertTrue(status['canUpdate'])
+        self.world.run('run', 'alvarium', 'fern')
+        self.assertEqual(self.world.git('describe', '--tags', '--exact-match'), 'fern')
+        self.assertEqual(self.world.state('alvarium')['from'], 'juniper')
+        self.assertEqual(self.world.state('alvarium')['message'], 'Alvarium is now at fern.')
+        self.assertEqual(self.world.status()['current'], 'fern')
 
     def test_notes_what_it_leaves_alone(self):
         self.world.run('run', 'alvarium', 'juniper')

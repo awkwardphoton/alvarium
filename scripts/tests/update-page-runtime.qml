@@ -68,12 +68,36 @@ ShellRoot {
             compare(find(page, "alvariumRow").title, "Alvarium Ivy");
             compare(page.summary, "1 system update · Alvarium Juniper is available");
 
+            step = "every release can be chosen, older ones to go back";
+            tryVerify(() => find(page, "versions").shown);
+            compare(page.targetTag, "juniper", "the choice is spent once updating starts");
+            verify(find(page, "release-fern") !== null);
+            verify(find(page, "release-ivy").text.indexOf("Installed") > 0);
+            find(page, "release-fern").clicked();
+            verify(page.goingBack);
+            compare(find(page, "updateAlvarium").text, "Go back to Fern");
+            compare(page.leftOut.map(release => release.tag).join(","), "ivy");
+            tryVerify(() => find(page, "notes-ivy") !== null && find(page, "notes-ivy").included);
+            verify(find(page, "notes-juniper") === null, "only what going back leaves out");
+            const captureBack = Quickshell.env("UPDATE_CAPTURE_BACK");
+            if (captureBack) { wait(900); page.grabToImage(result => console.log("UPDATE_CAPTURED", result.saveToFile(captureBack))); wait(300); }
+            find(page, "release-ivy").clicked();
+            compare(find(page, "updateAlvarium").text, "Installed");
+            verify(!find(page, "updateAlvarium").enabled);
+            find(page, "release-fern").clicked();
+            find(page, "updateAlvarium").clicked();
+            tryVerify(() => service.alvariumUpdate.state === "done" && service.alvariumUpdate.tag === "fern", 15000);
+            compare(service.alvariumUpdate.message, "Alvarium is now at fern.");
+            tryVerify(() => service.alvarium?.current === "fern", 10000);
+            compare(page.newer.map(release => release.tag).join(","), "ivy,juniper");
+            compare(page.targetTag, "juniper");
+
             step = "System › System update opens the page";
             settings.open();
             settings.page = "system";
             const content = settings.settingsWindow.contentItem;
             const row = find(content, "systemUpdateRow");
-            tryVerify(() => row.description === "1 system update · Alvarium Juniper is available", 10000);
+            tryVerify(() => row.description.indexOf("Alvarium Juniper is available") > 0, 10000);
             find(content, "openSystemUpdate").clicked();
             compare(settings.page, "update");
             verify(find(content, "settingsNavigation-update") === null, "only under System, not in the sidebar");

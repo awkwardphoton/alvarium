@@ -8,8 +8,9 @@
   alvarium-update alvarium-status
       Prints one JSON object: the Alvarium release this checkout runs, the
       releases on GitHub (read anonymously, as the repository is public; gh's
-      sign-in only when that fails, for a private fork), release notes for
-      every newer one, and whether updating can go ahead.
+      sign-in only when that fails, for a private fork), each with its release
+      notes, and whether updating can go ahead. Any release can be chosen:
+      newer ones to update, older ones to go back.
   alvarium-update start system | start alvarium TAG
       Starts the update in its own session and returns at once. Progress goes
       to a state file (see below) that Settings watches, so the update lives
@@ -278,12 +279,15 @@ def alvarium_status():
     latest = next((item['tagName'] for item in items if item.get('isLatest')), stable[-1]['tagName'] if stable else '')
     status['latest'] = latest
     for index, item in enumerate(items):
-        newer = position >= 0 and index > position
+        # Any release can be chosen, older ones too, so each carries its notes: what updating brings, or what
+        # going back leaves out. The public API has them already; through gh each is a call, so not the current one.
+        notes = item.get('body', '') if how == 'anonymous' else release_notes(repository, item['tagName']) \
+            if position >= 0 and index != position else ''
         status['releases'].append({'tag': item['tagName'], 'name': item.get('name') or item['tagName'],
                                    'publishedAt': item.get('publishedAt', ''), 'latest': item['tagName'] == latest,
                                    'prerelease': bool(item.get('isPrerelease')), 'current': index == position,
-                                   'newer': newer, 'notes': (item.get('body', '') if how == 'anonymous'
-                                                             else release_notes(repository, item['tagName'])) if newer else ''})
+                                   'newer': position >= 0 and index > position,
+                                   'older': position >= 0 and index < position, 'notes': notes})
     if state['branch']:
         status['problem'], status['message'] = 'branch', (
             f'This copy of Alvarium follows the branch {state["branch"]} rather than a release, so it\'s kept up to date '
