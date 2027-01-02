@@ -10,6 +10,7 @@ sudo scripts/build-iso                    # iso/out/alvarium-YYYY.MM.DD-x86_64.i
 scripts/test-iso                          # boot it in a QEMU window
 scripts/test-iso --smoke                  # headless boot check, screenshots in iso/out/vm
 scripts/test-iso --install-test           # headless install onto a VM disk, then boot it
+scripts/test-iso --install-test --encrypt # the same, on an encrypted disk
 ```
 
 The ISO holds a copy of this repository, so it installs offline too.
@@ -26,7 +27,9 @@ then the Alvarium installer opens full screen in sway (with tap-to-click), as ro
    system runs NetworkManager instead of releng's iwd and systemd-networkd). A cable
    just works.
 4. **Disk**: the whole disk is erased, after a confirmation tick. The disk the ISO
-   booted from is never listed.
+   booted from is never listed. Encryption is optional: LUKS on everything except
+   `/boot`, unlocked with a disk password at each start. An encrypted system boots
+   without the Alvarium splash, so the password prompt is the plain console's.
 5. **You**: name, login name, password, computer name and photo.
 6. **Tailscale**: sign in with a link or QR code. The signed-in node (named after the
    computer name, with Tailscale SSH on) is moved to the new system, so it starts on
@@ -66,5 +69,5 @@ Each boot menu also has a "no splash" entry.
   every executable in `/opt/alvarium`.
 - `airootfs/`: laid over releng's; starts the installer from `/root/.zlogin` on tty1.
 
-The installed system never gets the boot splash: the ISO's own boot is the only
-boot it changes.
+On UEFI the installed system gets the boot splash on its own boot entry, unless the
+disk is encrypted.

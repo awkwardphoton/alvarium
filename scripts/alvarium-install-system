@@ -45,6 +45,9 @@ MIN_DISK = 24 * 1024 * MIB
 SEPARATE_HOME_MIN = 64 * 1024 * MIB
 ROOT_WITH_HOME_MIN = 32 * 1024
 ROOT_WITH_HOME_MAX = 128 * 1024
+# What you type to unlock an encrypted disk. Printable ASCII, so the early boot
+# console can take it on every keyboard offered here.
+DISK_PASSWORD = re.compile(r'^[\x20-\x7e]{8,128}$')
 HOSTNAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
 # Sorted last: sudo uses the last matching rule, and archinstall's own
 # sudoers.d/00_<login> (password required) must not override this one.
@@ -248,6 +251,8 @@ def validate(plan, known_disks):
         raise ValueError(f'{disk["path"]} is too small for a separate /home')
     if not plan.get('eraseConfirmed'):
         raise ValueError('Erasing the disk was not confirmed')
+    if plan.get('encrypt') and not (isinstance(plan.get('diskPassword'), str) and DISK_PASSWORD.match(plan['diskPassword'])):
+        raise ValueError('The disk password must be 8 or more plain letters, digits, spaces or symbols')
     user = plan.get('user') or {}
     if not (isinstance(user.get('login'), str) and USER_NAME.match(user['login'])) or user['login'] in ('root', 'greeter'):
         raise ValueError('The login name must be lower case letters, digits, - or _')
@@ -305,8 +310,9 @@ def root_size(total_mib):
     return max(ROOT_WITH_HOME_MIN, min(ROOT_WITH_HOME_MAX, total_mib * 3 // 10))
 
 
-def disk_layout(disk, uefi, separate_home=False):
-    """A 1 GiB /boot, then an ext4 / on the rest, or an ext4 / and /home."""
+def disk_layout(disk, uefi, separate_home=False, encrypt=False):
+    """A 1 GiB /boot, then an ext4 / on the rest, or an ext4 / and /home.
+    Encrypted, everything but /boot is LUKS; / unlocks /home with a key file."""
     sector = {'unit': 'B', 'value': disk['sectorSize']}
 
     def size(mib):
@@ -328,16 +334,22 @@ def disk_layout(disk, uefi, separate_home=False):
             {'obj_id': 'alvarium-home', 'status': 'create', 'type': 'primary', 'start': size(1025 + root_mib),
              'size': size(rest - root_mib), 'fs_type': 'ext4', 'mountpoint': '/home', 'mount_options': [],
              'flags': [], 'dev_path': None, 'btrfs': []})
-    return {'config_type': 'default_layout',
-            'device_modifications': [{'device': disk['path'], 'wipe': True, 'partitions': partitions}]}
+    layout = {'config_type': 'default_layout',
+              'device_modifications': [{'device': disk['path'], 'wipe': True, 'partitions': partitions}]}
+    if encrypt:
+        layout['disk_encryption'] = {'encryption_type': 'luks', 'lvm_volumes': [],
+                                     'partitions': [part['obj_id'] for part in partitions if part['mountpoint'] != '/boot']}
+    return layout
 
 
 def archinstall_config(plan, disk, uefi, gpu_list):
     user = plan['user']
+    encrypt = bool(plan.get('encrypt'))
     return {
+        **({'encryption_password': plan['diskPassword']} if encrypt else {}),
         'archinstall-language': 'English',
         'script': 'guided',
-        'disk_config': disk_layout(disk, uefi, bool(plan.get('separateHome'))),
+        'disk_config': disk_layout(disk, uefi, bool(plan.get('separateHome')), encrypt),
         # removable: the boot loader also goes to the firmware's fallback path,
         # so the disk boots even where the firmware drops its boot entries.
         'bootloader_config': {'bootloader': 'Systemd-boot' if uefi else 'Grub', 'uki': False, 'removable': uefi},
@@ -431,10 +443,21 @@ def refresh_mirrors(job, dry_run):
         job.log(f'Using {len(servers)} mirrors, fastest first: ' + servers[0].split('=', 1)[1].strip())
 
 
-def release_target(job, dry_run):
-    """Unmounts what an earlier, failed attempt left at /mnt."""
+def lock_disk(job, disk, dry_run):
+    """Closes the encrypted partitions of a disk that are open (none when it isn't encrypted)."""
+    if dry_run:
+        return
+    for line in output(['lsblk', '-rno', 'NAME,TYPE', disk['path']]).splitlines():
+        name, _, kind = line.partition(' ')
+        if kind.strip() == 'crypt':
+            job.run(['cryptsetup', 'close', name])
+
+
+def release_target(job, disk, dry_run):
+    """Unmounts and locks what an earlier, failed attempt left at /mnt."""
     if not dry_run and os.path.ismount(TARGET):
         job.run(['umount', '-R', TARGET])
+    lock_disk(job, disk, dry_run)
 
 
 def install_arch(state, plan, disk, uefi, gpu_list, dry_run):
@@ -444,6 +467,8 @@ def install_arch(state, plan, disk, uefi, gpu_list, dry_run):
         shown = json.loads(json.dumps(config))
         shown['users'][0]['!password'] = '********'
         shown['!root-password'] = '********'
+        if 'encryption_password' in shown:
+            shown['encryption_password'] = '********'
         job.log(json.dumps(shown, indent=2))
     directory = Path(tempfile.mkdtemp(prefix='alvarium-archinstall-', dir='/run' if os.access('/run', os.W_OK) else None))
     try:
@@ -466,7 +491,7 @@ def install_arch(state, plan, disk, uefi, gpu_list, dry_run):
             log(current[0], text)
             return True
 
-        release_target(job, dry_run)
+        release_target(job, disk, dry_run)
         refresh_mirrors(job, dry_run)
         command = ['archinstall', '--config', path, '--silent', '--skip-version-check', '--skip-wifi-check']
         try:
@@ -477,7 +502,7 @@ def install_arch(state, plan, disk, uefi, gpu_list, dry_run):
             # A mirror stalled. Start again from the disk with other mirrors.
             log(current[0], 'Some downloads failed. Picking other mirrors and trying once more…')
             seen['failed download'] = False
-            release_target(Job(current[0], dry_run), dry_run)
+            release_target(Job(current[0], dry_run), disk, dry_run)
             refresh_mirrors(Job(current[0], dry_run), dry_run)
             job.run(command, on_line=follow)
         for task in ('disk', 'base', 'boot', 'user'):
@@ -803,11 +828,12 @@ def finish_task(state, task):
     emit('task', id=task, state='done')
 
 
-def unmount(dry_run):
+def unmount(disk, dry_run):
     job = Job('finish', dry_run)
     job.run(['sync'])
     if dry_run or os.path.ismount(TARGET):
         job.run(['umount', '-R', TARGET])
+    lock_disk(job, disk, dry_run)
 
 
 def run(args):
@@ -820,7 +846,7 @@ def run(args):
     dry_run = args.dry_run
     size = f'{disk["size"] / 1e9:.0f} GB'
     before = [
-        {'id': 'disk', 'title': f'Erase {disk["path"]} ({size}) and partition it' + (', with a separate /home' if plan.get('separateHome') else ''), 'root': True},
+        {'id': 'disk', 'title': f'Erase {disk["path"]} ({size}) and partition it' + (', encrypted' if plan.get('encrypt') else '') + (', with a separate /home' if plan.get('separateHome') else ''), 'root': True},
         {'id': 'base', 'title': 'Install Arch Linux and the Alvarium packages', 'root': True},
         {'id': 'boot', 'title': 'Set up ' + ('systemd-boot' if uefi else 'GRUB'), 'root': True},
         {'id': 'user', 'title': f'Create your account, {plan["user"]["login"]}', 'root': True},
@@ -828,7 +854,10 @@ def run(args):
                                  if (plan.get('github') or {}).get('release') else 'Copy Alvarium to the new system'), 'root': True},
         {'id': 'network', 'title': 'Set up the firewall' + (' and move your Tailscale sign-in' if plan.get('tailscale') else ''), 'root': True},
     ]
-    after = ([{'id': 'splash', 'title': 'Set up the Alvarium boot splash', 'root': True}] if uefi else []) + [
+    # An encrypted disk asks for its password on the plain console, which uses the
+    # keyboard you chose; the splash stays off so nothing comes between you and it.
+    splash = uefi and not plan.get('encrypt')
+    after = ([{'id': 'splash', 'title': 'Set up the Alvarium boot splash', 'root': True}] if splash else []) + [
         {'id': 'finish', 'title': 'Finish and unmount the new system', 'root': True}]
     state = {'tasks': before + after, 'done': set(skip)}
     emit('plan', tasks=state['tasks'], dryRun=dry_run, prefix='')
@@ -856,14 +885,14 @@ def run(args):
             run_alvarium(state, plan, photo, before, after, dry_run)
         finally:
             revoke_sudo(dry_run)
-        if uefi and 'splash' not in skip:
+        if splash and 'splash' not in skip:
             current = 'splash'
             start_task(state, 'splash')
             install_splash(plan, dry_run)
             finish_task(state, 'splash')
         current = 'finish'
         start_task(state, 'finish')
-        unmount(dry_run)
+        unmount(disk, dry_run)
         finish_task(state, 'finish')
     except Exception as error:  # noqa: BLE001 - reported to the window
         log(current, str(error))

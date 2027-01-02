@@ -12,8 +12,10 @@
 # only in the work directory (default /var/tmp/alvarium-iso) and the output
 # directory (default iso/out); nothing about this computer's boot or disks
 # changes. The copy holds this checkout's tracked files as they are on disk,
-# so `git add` new files first. Build from a release tag (scripts/release tag)
-# and the ISO knows its release; scripts/release publish attaches it.
+# so `git add` new files first. The ISO isn't part of a release: it stays the
+# same until the installer changes, and on its GitHub step it lists the
+# releases and downloads the one you pick. Its own copy is what it installs
+# offline, and it says which release that is when built from a tag.
 #
 # Test it with scripts/test-iso.
 set -euo pipefail

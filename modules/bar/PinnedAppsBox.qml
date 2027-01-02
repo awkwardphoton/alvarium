@@ -12,7 +12,8 @@ Row {
     readonly property var applications: {
         const applications = DesktopEntries.applications.values;
         return Array.from(pins.appIds)
-            .map(id => applications.find(entry => entry.id === id || entry.id === `${id}.desktop`))
+            .map(ids => ids.split("|").map(id => applications.find(entry => entry.id === id || entry.id === `${id}.desktop`))
+                .find(entry => !!entry))
             .filter(entry => !!entry);
     }
     spacing: Units.pinnedAppSpacing

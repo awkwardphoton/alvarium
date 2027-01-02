@@ -72,8 +72,9 @@ class AlvariumStatus(unittest.TestCase):
         self.assertEqual([release['tag'] for release in newer], ['ivy', 'juniper'])
         self.assertIn('System update in Settings', newer[0]['notes'])
         self.assertIn('**Muse** calls', newer[1]['notes'])
-        # The release you already run needs no changelog.
-        self.assertEqual(status['releases'][0]['notes'], '')
+        # Older releases can be chosen too, so every release has its notes.
+        self.assertEqual([release['older'] for release in status['releases']], [False, False, False])
+        self.assertIn('The first release', status['releases'][0]['notes'])
         # Public releases are read without gh or a sign-in.
         self.assertFalse(status['signedIn'])
         self.assertNotIn('release', self.world.log('gh.log'))
@@ -121,11 +122,33 @@ class AlvariumStatus(unittest.TestCase):
         # The releases are still shown.
         self.assertEqual(len([release for release in status['releases'] if release['newer']]), 2)
 
-    def test_a_branch_is_left_to_git(self):
-        self.world.git('checkout', '--quiet', '-b', 'main')
+    def test_another_branch_is_left_to_git(self):
+        self.world.git('checkout', '--quiet', '-b', 'mine')
         status = self.world.status()
         self.assertEqual(status['problem'], 'branch')
-        self.assertIn('branch main', status['message'])
+        self.assertIn('branch mine', status['message'])
+
+    def test_a_plain_clone_of_main_can_move_to_a_release(self):
+        self.world.git('checkout', '--quiet', '-b', 'main')
+        status = self.world.status()
+        self.assertEqual(status['problem'], '')
+        self.assertTrue(status['canUpdate'])
+        self.assertEqual(status['current'], 'fern')
+        self.assertEqual([release['tag'] for release in status['releases'] if release['newer']], ['ivy', 'juniper'])
+        self.assertIn('follows releases from then on', status['message'])
+
+    def test_main_past_the_newest_release_has_nothing_to_update(self):
+        self.world.git('fetch', '--quiet', '--tags', 'origin')
+        self.world.git('checkout', '--quiet', '-B', 'main', 'origin/main')
+        status = self.world.status()
+        self.assertEqual(status['current'], 'juniper')
+        self.assertFalse(any(release['newer'] for release in status['releases']))
+
+    def test_main_with_your_own_commits_is_left_to_git(self):
+        self.world.git('checkout', '--quiet', '-b', 'main')
+        self.world.git('-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'mine')
+        self.assertEqual(self.world.status()['problem'], 'branch')
+        self.assertNotEqual(self.world.run('run', 'alvarium', 'ivy', check=False).returncode, 0)
 
     def test_a_commit_that_isnt_a_release(self):
         (self.world.checkout / 'extra').write_text('x\n')
@@ -151,9 +174,20 @@ class AlvariumUpdate(unittest.TestCase):
         self.assertTrue(all(step['state'] == 'done' for step in state['steps']))
         installed = self.world.log('install.log')
         # The new release's own installer finished the setup, then the shell reloaded.
-        self.assertIn('alvarium-install run --plan {"venvs": [], "launchers": true}', installed)
+        self.assertIn('alvarium-install run --plan {"packages": [], "venvs": [], "launchers": true}', installed)
         self.assertTrue(installed.strip().endswith('reloaded'))
         self.assertEqual(self.world.status()['current'], 'ivy')
+
+    def test_goes_back_to_an_older_release(self):
+        self.world.run('run', 'alvarium', 'juniper')
+        status = self.world.status()
+        self.assertEqual([release['tag'] for release in status['releases'] if release['older']], ['fern', 'ivy'])
+        self.assertTrue(status['canUpdate'])
+        self.world.run('run', 'alvarium', 'fern')
+        self.assertEqual(self.world.git('describe', '--tags', '--exact-match'), 'fern')
+        self.assertEqual(self.world.state('alvarium')['from'], 'juniper')
+        self.assertEqual(self.world.state('alvarium')['message'], 'Alvarium is now at fern.')
+        self.assertEqual(self.world.status()['current'], 'fern')
 
     def test_notes_what_it_leaves_alone(self):
         self.world.run('run', 'alvarium', 'juniper')
@@ -165,6 +199,29 @@ class AlvariumUpdate(unittest.TestCase):
         (self.world.folder / 'no-system-helper').touch()
         self.world.run('run', 'alvarium', 'juniper')
         self.assertIn('sudo ', ' '.join(self.world.state('alvarium')['notes']))
+
+    def test_moves_a_clone_of_main_to_the_release(self):
+        self.world.git('checkout', '--quiet', '-b', 'main')
+        self.world.run('run', 'alvarium', 'ivy')
+        self.assertEqual(self.world.git('describe', '--tags', '--exact-match'), 'ivy')
+        self.assertEqual(self.world.status()['branch'], '')
+
+    def test_installs_the_packages_a_release_adds(self):
+        self.world.run('run', 'alvarium', 'juniper')
+        # Not grim (turned down before) nor extra (optional).
+        self.assertEqual(self.world.log('pacman.log').strip(),
+                         'pacman -Syu --needed --noconfirm --noprogressbar newcore newtool')
+        self.assertEqual(self.world.state('alvarium')['state'], 'done')
+
+    def test_no_new_packages_leaves_pacman_alone(self):
+        self.world.run('run', 'alvarium', 'ivy')
+        self.assertEqual(self.world.log('pacman.log'), '')
+
+    def test_stays_put_when_packages_fail(self):
+        (self.world.folder / 'pacman-fails').touch()
+        self.assertNotEqual(self.world.run('run', 'alvarium', 'juniper', check=False).returncode, 0)
+        self.assertEqual(self.world.git('describe', '--tags', '--exact-match'), 'fern')
+        self.assertIn('not changed', self.world.state('alvarium')['message'])
 
     def test_unknown_release_changes_nothing(self):
         result = self.world.run('run', 'alvarium', 'rose', check=False)

@@ -8,8 +8,11 @@
   alvarium-update alvarium-status
       Prints one JSON object: the Alvarium release this checkout runs, the
       releases on GitHub (read anonymously, as the repository is public; gh's
-      sign-in only when that fails, for a private fork), release notes for
-      every newer one, and whether updating can go ahead.
+      sign-in only when that fails, for a private fork), each with its release
+      notes, and whether updating can go ahead. Any release can be chosen:
+      newer ones to update, older ones to go back. A plain clone of main (as
+      the README's install once made) can move to a release too, as long as it
+      holds no changes or commits of yours.
   alvarium-update start system | start alvarium TAG
       Starts the update in its own session and returns at once. Progress goes
       to a state file (see below) that Settings watches, so the update lives
@@ -252,6 +255,40 @@ def checkout_state():
     return state, None
 
 
+def follows_main(state):
+    """A plain clone of main with no commits of its own, which can move to a release."""
+    if state['branch'] != 'main':
+        return False
+    own = git('rev-list', '--count', 'refs/remotes/origin/main..HEAD')
+    return own.returncode == 0 and own.stdout.strip() == '0'
+
+
+def package_list(ref):
+    """{package: group} from scripts/alvarium_install.py at a commit ({} when it has none)."""
+    text = git('show', f'{ref}:scripts/alvarium_install.py')
+    if text.returncode != 0:
+        return {}
+    module = {'__name__': 'alvarium_install_at_ref'}
+    try:
+        exec(compile(text.stdout, 'alvarium_install.py', 'exec'), module)  # the release's own code, about to be run anyway
+        return {name: group for name, group, _ in module['PACKAGES']}
+    except Exception:  # noqa: BLE001 - an unreadable list only means nothing is added
+        return {}
+
+
+def packages_to_add(old, target):
+    """What the release at `target` needs and this computer lacks: every core package,
+    and recommended ones new since `old`. Ones you chose not to install before
+    stay that way. pacman -T counts a package that provides another (quickshell-git)."""
+    before, after = package_list(old), package_list(target)
+    wanted = [name for name, group in after.items()
+              if group == 'core' or (group == 'recommended' and before and name not in before)]
+    if not wanted:
+        return []
+    missing = run(['pacman', '-T', *wanted]).stdout.split()
+    return [name for name in wanted if name in missing]
+
+
 def alvarium_status():
     state, problem = checkout_state()
     status = dict(state, repo=DEFAULT_REPO, current='', releases=[], latest='', signedIn=False, canUpdate=False,
@@ -277,22 +314,31 @@ def alvarium_status():
     tags = {item['tagName'] for item in items}
     status['current'] = current = next((tag for tag in state['tags'] if tag in tags), '')
     position = next((index for index, item in enumerate(items) if item['tagName'] == current), -1)
+    follows = follows_main(state)
+    if follows:
+        # The newest release main already has in it; anything after that is an update.
+        contained = set(git('tag', '--merged', 'HEAD').stdout.split())
+        position = max((index for index, item in enumerate(items) if item['tagName'] in contained), default=-1)
+        status['current'] = current = items[position]['tagName'] if position >= 0 else ''
     stable = [item for item in items if not item.get('isPrerelease')]
     latest = next((item['tagName'] for item in items if item.get('isLatest')), stable[-1]['tagName'] if stable else '')
     status['latest'] = latest
     for index, item in enumerate(items):
-        newer = position >= 0 and index > position
+        # Any release can be chosen, older ones too, so each carries its notes: what updating brings, or what
+        # going back leaves out. The public API has them already; through gh each is a call, so not the current one.
+        notes = item.get('body', '') if how == 'anonymous' else release_notes(repository, item['tagName']) \
+            if (position >= 0 or follows) and index != position else ''
         status['releases'].append({'tag': item['tagName'], 'name': item.get('name') or item['tagName'],
                                    'publishedAt': item.get('publishedAt', ''), 'latest': item['tagName'] == latest,
                                    'prerelease': bool(item.get('isPrerelease')), 'current': index == position,
-                                   'newer': newer, 'notes': (item.get('body', '') if how == 'anonymous'
-                                                             else release_notes(repository, item['tagName'])) if newer else ''})
-    if state['branch']:
+                                   'newer': (position >= 0 or follows) and index > position,
+                                   'older': position >= 0 and index < position, 'notes': notes})
+    if state['branch'] and not follows:
         status['problem'], status['message'] = 'branch', (
             f'This copy of Alvarium follows the branch {state["branch"]} rather than a release, so it\'s kept up to date '
             f'with git, not from here. To follow releases instead, check one out: git -C {state["shortCheckout"]} '
             f'checkout {latest or "TAG"}')
-    elif not current:
+    elif not current and not follows:
         status['problem'], status['message'] = 'not-release', (
             f'This copy of Alvarium is at commit {state["commit"]}, which isn\'t a release, so it isn\'t switched from '
             f'here in case that loses work. Check out a release with git: git -C {state["shortCheckout"]} checkout '
@@ -304,6 +350,9 @@ def alvarium_status():
             f'been changed, so updating would mix your changes into the new release. Keep them somewhere first, for '
             f'example with git -C {state["shortCheckout"]} stash, or undo them with git -C {state["shortCheckout"]} '
             'checkout -- . and check again.')
+    elif follows and any(not item['current'] for item in status['releases']):
+        status['message'] = ('This copy of Alvarium follows the branch main. Choosing a release moves it there, '
+                             'and it follows releases from then on.')
     status['canUpdate'] = not status['problem']
     return status
 
@@ -472,7 +521,8 @@ def run_alvarium(tag):
     state, problem = checkout_state()
     if problem:
         return progress.finish(False, problem[1])
-    if state['branch']:
+    follows = follows_main(state)
+    if state['branch'] and not follows:
         return progress.finish(False, f'This copy of Alvarium follows the branch {state["branch"]}; update it with git.')
     if state['dirty']:
         return progress.finish(False, 'This copy of Alvarium has changes of yours; keep or undo them first.')
@@ -486,6 +536,23 @@ def run_alvarium(tag):
     if not target:
         return progress.finish(False, f'GitHub has no release called {tag}.')
 
+    # Before switching, so the new release never starts without something it needs.
+    packages = packages_to_add(old, target)
+    if packages:
+        progress.step('Install new packages: ' + ', '.join(packages))
+        if (PACMAN_DB / 'db.lck').exists():
+            return progress.finish(False, 'Another package manager is running (pacman\'s database is locked). Try again '
+                                          'when it has finished. Alvarium was not changed.')
+        # -Syu, as Arch doesn't support adding packages to a system that is behind.
+        code = stream(progress, [*SUDO, 'pacman', '-Syu', '--needed', '--noconfirm', '--noprogressbar', *packages])
+        if code == 126 and SUDO[:1] == ['pkexec']:
+            return progress.finish(False, 'The administrator password wasn\'t given, so Alvarium was not changed.')
+        if code != 0:
+            return progress.finish(False, f'Alvarium {tag} needs packages that could not be installed (pacman exit {code}), '
+                                          f'so Alvarium was not changed. The full log is in '
+                                          f'{short_home(STATE_DIR / "update-alvarium.log")}.')
+        progress.note('System packages were updated too. Restart when convenient to finish updating them.')
+
     progress.step(f'Switch to Alvarium {tag}')
     if stream(progress, ['git', '-C', CHECKOUT, 'checkout', '--quiet', f'refs/tags/{tag}']) != 0:
         return progress.finish(False, f'git couldn\'t switch to {tag}; nothing was changed.')
@@ -494,7 +561,7 @@ def run_alvarium(tag):
     progress.step('Finish setting up')
     venvs = [name for name, requirements in VENVS.items()
              if (CHECKOUT / name / 'bin/python').exists() and changed(old, target, requirements)]
-    plan = {'venvs': [{'.venv-colors': 'colors', '.venv-icons': 'icons', '.venv-cast': 'cast'}[name] for name in venvs],
+    plan = {'packages': [], 'venvs': [{'.venv-colors': 'colors', '.venv-icons': 'icons', '.venv-cast': 'cast'}[name] for name in venvs],
             'launchers': True}
     installer = CHECKOUT / 'scripts/alvarium-install'
     failed = ''
