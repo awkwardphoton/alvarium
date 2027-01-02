@@ -2,7 +2,8 @@
 # Runs the Settings › System update test against a throwaway world
 # (update_fixture.py): a local repository with releases, fake gh, pacman and
 # yay first on PATH. Neither the real checkout nor the system is touched.
-# UPDATE_CAPTURE=<file.png> saves a screenshot.
+# UPDATE_CAPTURE=<file.png> saves a screenshot, UPDATE_CAPTURE_BACK=<file.png> one
+# of going back to an older release.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 test_file="$(mktemp "$root/.update-page-runtime-XXXXXX.qml")"

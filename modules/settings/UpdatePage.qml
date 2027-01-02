@@ -21,11 +21,15 @@ ColumnLayout {
     readonly property var releases: alvarium?.releases ?? []
     readonly property var newer: releases.filter(release => release.newer)
     readonly property var currentRelease: releases.find(release => release.current) ?? null
-    // The release chosen to update to; the newest stable one unless changed.
+    // The release chosen to run: any of them, older ones too. The newest stable one unless changed.
     property string chosenTag: ""
-    readonly property string targetTag: newer.some(release => release.tag === chosenTag) ? chosenTag
-        : (newer.filter(release => !release.prerelease).slice(-1)[0] ?? newer.slice(-1)[0])?.tag ?? ""
-    readonly property var target: newer.find(release => release.tag === targetTag) ?? null
+    readonly property string targetTag: releases.some(release => release.tag === chosenTag) ? chosenTag
+        : (newer.filter(release => !release.prerelease).slice(-1)[0] ?? newer.slice(-1)[0] ?? currentRelease)?.tag ?? ""
+    readonly property var target: releases.find(release => release.tag === targetTag) ?? null
+    readonly property bool goingBack: !!target && !!target.older
+    // Going back leaves out the releases after the chosen one, up to yours (oldest first).
+    readonly property var leftOut: goingBack ? releases.slice(releases.indexOf(target) + 1, releases.indexOf(currentRelease) + 1) : []
+    readonly property bool canChoose: !!alvarium && !!currentRelease && releases.length > 1 && !service.alvariumRunning
     property bool showPackages: false
 
     // One line for the System page's System update row.
@@ -271,62 +275,73 @@ ColumnLayout {
             }
         }
         UpdateReveal {
-            shown: !!root.alvarium && root.newer.length > 0 && !service.alvariumRunning
+            objectName: "versions"
+            shown: root.canChoose
             spacing: 0
             UI.TypeText {
                 Layout.fillWidth: true
                 Layout.bottomMargin: Units.dp(4)
-                text: "Newer releases"
+                text: "Versions"
                 typescale: Typography.label.large
                 color: UI.Theme.onSurfaceVariant
             }
             Repeater {
-                model: root.newer.slice().reverse()
+                // Newest first, as GitHub shows them.
+                model: root.releases.slice().reverse()
                 delegate: UI.RadioButton {
-                    id: releaseChoice
                     required property var modelData
                     objectName: "release-" + modelData.tag
                     Layout.fillWidth: true
                     checked: root.targetTag === modelData.tag
                     enabled: root.alvarium?.canUpdate ?? false
-                    text: modelData.name + (modelData.latest ? "  ·  Latest" : modelData.prerelease ? "  ·  Preview" : "")
+                    text: modelData.name + (modelData.current ? "  ·  Installed" : "")
+                        + (modelData.latest ? "  ·  Latest" : modelData.prerelease ? "  ·  Preview" : "")
                     onClicked: root.chosenTag = modelData.tag
                 }
             }
         }
         UpdateReveal {
             objectName: "changelog"
-            shown: !!root.alvarium && root.newer.length > 0 && !service.alvariumRunning
+            shown: root.canChoose && (root.goingBack ? root.leftOut.length > 0 : root.newer.length > 0)
             UI.TypeText {
                 Layout.fillWidth: true
                 Layout.topMargin: Units.dp(8)
-                text: "What's new since " + (root.currentRelease?.name ?? "this version")
+                text: root.goingBack ? "Going back to " + root.target.name + " leaves out"
+                    : "What's new since " + (root.currentRelease?.name ?? "this version")
                 typescale: Typography.label.large
                 color: UI.Theme.onSurfaceVariant
             }
             Repeater {
                 // Newest first, as GitHub shows them.
-                model: root.newer.slice().reverse()
+                model: (root.goingBack ? root.leftOut : root.newer).slice().reverse()
                 delegate: ReleaseNote {
                     required property var modelData
                     objectName: "notes-" + modelData.tag
                     Layout.fillWidth: true
                     release: modelData
                     // Releases after the chosen one aren't part of this update.
-                    included: !root.target || modelData.publishedAt <= root.target.publishedAt
+                    included: root.goingBack || !root.target || root.target.current || modelData.publishedAt <= root.target.publishedAt
                 }
             }
+        }
+        UpdateReveal {
+            shown: root.canChoose
             UI.Button {
                 objectName: "updateAlvarium"
                 Layout.topMargin: Units.dp(8)
-                text: root.target ? "Update to " + root.target.name : "Update"
-                symbol: "system_update_alt"
-                enabled: (root.alvarium?.canUpdate ?? false) && !!root.target && !service.alvariumRunning
-                onClicked: service.updateAlvarium(root.targetTag)
+                text: !root.target ? "Update" : root.target.current ? "Installed"
+                    : (root.goingBack ? "Go back to " : "Update to ") + root.target.name
+                symbol: root.goingBack ? "history" : "system_update_alt"
+                enabled: (root.alvarium?.canUpdate ?? false) && !!root.target && !root.target.current && !service.alvariumRunning
+                onClicked: {
+                    service.updateAlvarium(root.targetTag);
+                    root.chosenTag = "";
+                }
             }
             UI.TypeText {
                 Layout.fillWidth: true
-                text: "Alvarium reloads when it's done, and Settings opens here again."
+                text: (root.goingBack ? "Your settings and files stay; what the newer releases added goes away until you update again. " : "")
+                    + "Alvarium reloads when it's done, and Settings opens here again."
                 typescale: Typography.body.small
                 color: UI.Theme.onSurfaceVariant
                 wrapMode: Text.Wrap

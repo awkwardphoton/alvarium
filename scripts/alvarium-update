@@ -8,10 +8,11 @@
   alvarium-update alvarium-status
       Prints one JSON object: the Alvarium release this checkout runs, the
       releases on GitHub (read anonymously, as the repository is public; gh's
-      sign-in only when that fails, for a private fork), release notes for
-      every newer one, and whether updating can go ahead. A plain clone
-      of main (as the README's install once made) can move to a release too,
-      as long as it holds no changes or commits of yours.
+      sign-in only when that fails, for a private fork), each with its release
+      notes, and whether updating can go ahead. Any release can be chosen:
+      newer ones to update, older ones to go back. A plain clone of main (as
+      the README's install once made) can move to a release too, as long as it
+      holds no changes or commits of yours.
   alvarium-update start system | start alvarium TAG
       Starts the update in its own session and returns at once. Progress goes
       to a state file (see below) that Settings watches, so the update lives
@@ -320,12 +321,15 @@ def alvarium_status():
     latest = next((item['tagName'] for item in items if item.get('isLatest')), stable[-1]['tagName'] if stable else '')
     status['latest'] = latest
     for index, item in enumerate(items):
-        newer = (position >= 0 or follows) and index > position
+        # Any release can be chosen, older ones too, so each carries its notes: what updating brings, or what
+        # going back leaves out. The public API has them already; through gh each is a call, so not the current one.
+        notes = item.get('body', '') if how == 'anonymous' else release_notes(repository, item['tagName']) \
+            if (position >= 0 or follows) and index != position else ''
         status['releases'].append({'tag': item['tagName'], 'name': item.get('name') or item['tagName'],
                                    'publishedAt': item.get('publishedAt', ''), 'latest': item['tagName'] == latest,
                                    'prerelease': bool(item.get('isPrerelease')), 'current': index == position,
-                                   'newer': newer, 'notes': (item.get('body', '') if how == 'anonymous'
-                                                             else release_notes(repository, item['tagName'])) if newer else ''})
+                                   'newer': (position >= 0 or follows) and index > position,
+                                   'older': position >= 0 and index < position, 'notes': notes})
     if state['branch'] and not follows:
         status['problem'], status['message'] = 'branch', (
             f'This copy of Alvarium follows the branch {state["branch"]} rather than a release, so it\'s kept up to date '
@@ -343,8 +347,8 @@ def alvarium_status():
             f'been changed, so updating would mix your changes into the new release. Keep them somewhere first, for '
             f'example with git -C {state["shortCheckout"]} stash, or undo them with git -C {state["shortCheckout"]} '
             'checkout -- . and check again.')
-    elif follows and any(item['newer'] for item in status['releases']):
-        status['message'] = ('This copy of Alvarium follows the branch main. Updating moves it to the release you choose, '
+    elif follows and any(not item['current'] for item in status['releases']):
+        status['message'] = ('This copy of Alvarium follows the branch main. Choosing a release moves it there, '
                              'and it follows releases from then on.')
     status['canUpdate'] = not status['problem']
     return status
@@ -469,8 +473,6 @@ def run_alvarium(tag):
     target = git('rev-parse', '--verify', '--quiet', f'refs/tags/{tag}^{{commit}}').stdout.strip()
     if not target:
         return progress.finish(False, f'GitHub has no release called {tag}.')
-    if follows and git('merge-base', '--is-ancestor', target, 'HEAD').returncode == 0:
-        return progress.finish(False, f'This copy of Alvarium already includes {tag}.')
 
     # Before switching, so the new release never starts without something it needs.
     packages = packages_to_add(old, target)
