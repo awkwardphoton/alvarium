@@ -89,10 +89,11 @@ Scope {
     // again; one that finished before Settings looked doesn't count.
     property var seenFinish: ({})
     function finishedSince(kind, update) {
-        const finished = update.state !== "running" ? (update.finishedAt ?? 0) : 0;
+        // With the pid, as two quick updates can finish within the same second.
+        const finished = update.state !== "running" && update.finishedAt ? update.finishedAt + ":" + update.pid : "";
         const before = seenFinish[kind];
         seenFinish[kind] = finished;
-        return before !== undefined && finished > 0 && finished !== before;
+        return before !== undefined && finished !== "" && finished !== before;
     }
     onSystemUpdateChanged: if (finishedSince("system", systemUpdate)) checkSystem()
     onAlvariumUpdateChanged: if (finishedSince("alvarium", alvariumUpdate)) checkAlvarium()

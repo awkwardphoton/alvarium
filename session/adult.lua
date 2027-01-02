@@ -28,15 +28,7 @@ hl.monitor({
     output   = "",
     mode     = "preferred",
     position = "auto",
-    scale    = 1,
-})
-
--- Highest advertised refresh rate at the Acer VG270's native resolution.
-hl.monitor({
-    output = "HDMI-A-1",
-    mode = "1920x1080@74.97",
-    position = "auto",
-    scale = 1,
+    scale    = "auto",
 })
 
 
@@ -46,7 +38,7 @@ hl.monitor({
 
 -- Set programs that you use
 local terminal    = "kitty"
-local fileManager = "dolphin"
+local fileManager = "/opt/alvarium/scripts/file-explorer"
 local menu        = "/opt/alvarium/scripts/app-launcher"
 
 
@@ -249,7 +241,7 @@ hl.config({
 
 hl.config({
     misc = {
-        force_default_wallpaper = -1,    -- Set to 0 or 1 to disable the anime mascot wallpapers
+        force_default_wallpaper = 0,     -- The plain backdrop if no wallpaper is set (-1: the anime mascots)
         disable_hyprland_logo   = false, -- If true disables the random hyprland logo / anime girl background. :(
     },
 })

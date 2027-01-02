@@ -103,6 +103,41 @@ ScrollPage {
         }
     }
 
+    UI.SettingsSection {
+        Layout.fillWidth: true
+        visible: !!root.chosen
+        OptionRow {
+            objectName: "installerEncrypt"
+            title: "Encrypt the disk"
+            description: "Nobody can read your files without the disk password, even with the disk in another computer. You type it each time the computer starts. Recommended for laptops."
+            checked: root.installer.encryptDisk
+            onToggled: on => root.installer.encryptDisk = on
+        }
+        UI.TextField {
+            objectName: "installerDiskPassword"
+            Layout.fillWidth: true
+            visible: root.installer.encryptDisk
+            label: "Disk password"
+            echoMode: TextInput.Password
+            text: root.installer.diskPassword
+            error: root.installer.diskPassword.length > 0 && !root.installer.diskPasswordValid
+            supportingText: error ? "Use 8 or more plain letters, digits, spaces or symbols, without accents."
+                : "If you forget it, your files can't be recovered."
+            onTextEdited: root.installer.diskPassword = text
+        }
+        UI.TextField {
+            objectName: "installerDiskPasswordAgain"
+            Layout.fillWidth: true
+            visible: root.installer.encryptDisk
+            label: "Disk password again"
+            echoMode: TextInput.Password
+            text: root.installer.diskPasswordAgain
+            error: root.installer.diskPasswordAgain.length > 0 && root.installer.diskPasswordAgain !== root.installer.diskPassword
+            supportingText: error ? "The passwords don't match." : ""
+            onTextEdited: root.installer.diskPasswordAgain = text
+        }
+    }
+
     UI.TypeText {
         Layout.fillWidth: true
         visible: !!root.report

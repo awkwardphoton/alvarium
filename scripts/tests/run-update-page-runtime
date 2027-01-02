@@ -2,7 +2,8 @@
 # Runs the Settings › System update test against a throwaway world
 # (update_fixture.py): a local repository with releases, fake gh, pacman and
 # yay first on PATH. Neither the real checkout nor the system is touched.
-# UPDATE_CAPTURE=<file.png> saves a screenshot.
+# UPDATE_CAPTURE=<file.png> saves a screenshot, UPDATE_CAPTURE_BACK=<file.png> one
+# of going back to an older release.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 test_file="$(mktemp "$root/.update-page-runtime-XXXXXX.qml")"
@@ -16,7 +17,7 @@ output="$(env "${fixture[@]}" PATH="$world/world/bin:$PATH" HOME="$world/home" \
     timeout -k 2 60 quickshell -p "$test_file" 2>&1 || true)"
 if ! grep -q UPDATE_PAGE_RUNTIME_PASS <<<"$output" || grep -q UPDATE_PAGE_RUNTIME_FAIL <<<"$output"; then
     grep -E "UPDATE|ERROR|caused by|qml:|Failed" <<<"$output" >&2 || true
-    ls "$world/world/state" >&2; tail -5 "$world/world/state/"*.log >&2 || true
+    ls "$world/world/state" >&2; tail -n 5 "$world/world/state/"*.log >&2 || true
     echo "update page runtime: FAIL" >&2
     exit 1
 fi

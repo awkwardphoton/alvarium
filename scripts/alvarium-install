@@ -78,6 +78,16 @@ def installed_packages():
     return set(out.split())
 
 
+def missing_core():
+    """Core packages nothing installed provides (pacman -T knows quickshell-git is a quickshell)."""
+    core = [name for name, group, _ in PACKAGES if group == 'core']
+    try:
+        missing = subprocess.run(['pacman', '-T', *core], capture_output=True, text=True).stdout.split()
+    except OSError:
+        return []
+    return [name for name in core if name in missing]
+
+
 def read_json(path):
     try:
         return json.loads(Path(path).read_text())
@@ -274,7 +284,9 @@ def venv(job, key):
     target = job.paths.venvs / directory
     if not (target / 'bin/python').exists():
         job.run([sys.executable, '-m', 'venv', target])
-    job.run([target / 'bin/pip', 'install', '--disable-pip-version-check', '-r', ROOT / requirements])
+    # Not bin/pip: the ISO's copy of the colors environment was made somewhere
+    # else, so its scripts aren't executable and name a Python that is gone.
+    job.run([target / 'bin/python', '-m', 'pip', 'install', '--disable-pip-version-check', '-r', ROOT / requirements])
 
 
 def generated_hypr_config(keyboard=None):
@@ -460,6 +472,10 @@ def run_root(plan, dry_run, skip):
 def run(args, paths):
     me = pwd.getpwuid(os.getuid()).pw_name
     plan = validate_plan(json.loads(args.plan), {account['user'] for account in other_accounts(me)})
+    if 'packages' not in plan:
+        # Only the updater in Alvarium 1.0 leaves this out: it switches to a newer
+        # release without installing what that release needs, so do it here.
+        plan['packages'] = missing_core()
     skip = set(filter(None, (args.skip or '').split(',')))
     dry_run = args.dry_run
     privileged = root_plan(plan)

@@ -83,6 +83,12 @@ Scope {
     property bool eraseConfirmed: false
     // A separate /home partition, offered on disks big enough for one.
     property bool separateHome: true
+    // Full-disk encryption (LUKS), off unless chosen. The backend checks the same rule.
+    property bool encryptDisk: false
+    property string diskPassword: ""
+    property string diskPasswordAgain: ""
+    readonly property bool diskPasswordValid: /^[\x20-\x7e]{8,128}$/.test(diskPassword)
+    readonly property bool encryptionValid: !encryptDisk || (diskPasswordValid && diskPassword === diskPasswordAgain)
     // Language and keyboard. The keyboard follows the language until you pick one.
     property string locale: "en_US.UTF-8"
     property string keyboard: "us"
@@ -171,7 +177,8 @@ Scope {
         if (!report) return;
         if (systemMode) {
             venvChoices = {colors: true, icons: true, cast: false};
-            packageChoices = {};
+            // The new system needs a browser; untick it in Options for another.
+            packageChoices = {firefox: true};
             hostname = report.hostname || "alvarium";
             timezone = report.timezone || "UTC";
             locale = report.locale || "en_US.UTF-8";
@@ -205,6 +212,8 @@ Scope {
             disk: disk,
             eraseConfirmed: eraseConfirmed,
             separateHome: canSeparateHome && separateHome,
+            encrypt: encryptDisk,
+            diskPassword: encryptDisk ? diskPassword : "",
             hostname: hostname,
             timezone: timezone,
             locale: locale,
@@ -243,6 +252,7 @@ Scope {
         if (systemMode) {
             const target = report.disks.find(item => item.path === disk);
             if (target) lines.push({icon: "delete_forever", text: "Erase " + (target.model || target.path) + " (" + target.path + ") and install Arch Linux on it" + (canSeparateHome && separateHome ? ", with /home on its own partition" : ""), root: true});
+            if (encryptDisk) lines.push({icon: "encrypted", text: "Encrypt the disk, asking for its password each time the computer starts", root: true});
             lines.push({icon: "package_2", text: "Install Hyprland, Quickshell and every Alvarium package" + (chosen(packageChoices).length ? ", with " + chosen(packageChoices).join(", ") : ""), root: true});
             lines.push({icon: "account_circle", text: "Create " + loginName + (trimmedName ? " for " + trimmedName : "") + (hasNewPhoto ? ", with your photo" : "") + ", who can use sudo", root: true});
             if (systemMode) lines.push({icon: "shield_person", text: "Give the root account its own password", root: true});
@@ -281,7 +291,7 @@ Scope {
     }
     readonly property bool canGoBack: step > 0 && stepId !== "install" && stepId !== "finish"
     readonly property bool canGoNext: stepId === "check" ? !!report
-        : stepId === "disk" ? !!report && disk.length > 0 && eraseConfirmed
+        : stepId === "disk" ? !!report && disk.length > 0 && eraseConfirmed && encryptionValid
         : stepId === "account" ? accountValid
         : stepId === "root" ? rootValid
         : stepId === "profile" ? nameValid

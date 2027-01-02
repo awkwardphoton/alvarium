@@ -6,8 +6,10 @@
 # Run from a checkout, it goes straight to scripts/install. Downloaded on its
 # own, it first installs git and Python, clones Alvarium to ~/.config/alvarium (or
 # $ALVARIUM_DIR) from $ALVARIUM_REPO, and then runs scripts/install from there.
-# A checkout that is already there is updated with a fast-forward pull, never
-# reset, so local changes are kept.
+# The clone is put on the newest release, which Settings › System update can then
+# update. A checkout that is already there moves to the newest release too, or is
+# updated with a fast-forward pull if it follows a branch. It is never reset, so
+# local changes are kept.
 #
 # The repository is public, so the clone needs no sign-in.
 #
@@ -32,6 +34,15 @@ run() {
     (( dry_run )) || "$@"
 }
 
+# Puts the clone in $dir on its newest release (vX.Y); without one it stays where it is.
+newest_release() {
+    local tag
+    tag="$(git -C "$dir" tag --list 'v[0-9]*.[0-9]*' --sort=-v:refname 2>/dev/null | head -n1)"
+    [[ -n "$tag" ]] || return 0
+    say "Using release $tag"
+    run git -C "$dir" -c advice.detachedHead=false checkout "$tag"
+}
+
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 if [[ -n "$here" && -f "$here/shell.qml" && -x "$here/scripts/install" ]]; then
     dir="$here"
@@ -50,7 +61,12 @@ else
     fi
     if [[ -d "$dir/.git" ]]; then
         say "Updating $dir"
-        run git -C "$dir" pull --ff-only
+        if git -C "$dir" symbolic-ref -q HEAD >/dev/null; then
+            run git -C "$dir" pull --ff-only
+        else
+            run git -C "$dir" fetch --tags origin
+            newest_release
+        fi
     elif [[ -e "$dir" ]]; then
         echo "$dir exists but is not an Alvarium checkout. Move it aside, or set ALVARIUM_DIR." >&2
         exit 1
@@ -62,6 +78,7 @@ else
         else
             run git clone "$repo" "$dir"
         fi
+        newest_release
     fi
     if (( dry_run )) && [[ ! -x "$dir/scripts/install" ]]; then
         say "Dry run: would now run $dir/scripts/install $*"

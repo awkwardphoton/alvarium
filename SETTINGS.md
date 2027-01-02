@@ -34,9 +34,12 @@ systemd and the like). **Update** runs `pacman -Syu` through the administrator
 prompt. AUR updates, when `paru` or `yay` is installed, open in a terminal,
 because the helper asks questions while it builds.
 
-**Alvarium** shows the release this computer runs, the newer releases, and their
-GitHub release notes from yours to the newest. Pick one and update: Alvarium
-fetches the tags, checks out the release, runs that release's own
+**Alvarium** shows the release this computer runs and every release on GitHub,
+newest first, to pick the version you want. It starts on the newest stable
+release, with the release notes from yours to it. Choosing an older release
+goes back to it instead, and shows the notes of what that leaves out; your
+settings and files stay. Either way Alvarium fetches the tags, checks out the
+release, runs that release's own
 `scripts/alvarium-install` for Python environments whose requirements changed
 and the app launchers, then reloads the shell and opens Settings on this page
 again. The repository is public, so releases are read and downloaded without
