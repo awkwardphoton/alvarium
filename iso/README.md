@@ -7,10 +7,6 @@ it by `scripts/build-iso`, plus a copy of this checkout at `/opt/alvarium`.
 ```bash
 sudo pacman -S --needed archiso librsvg gcc   # once
 sudo scripts/build-iso                    # iso/out/alvarium-YYYY.MM.DD-x86_64.iso
-scripts/test-iso                          # boot it in a QEMU window
-scripts/test-iso --smoke                  # headless boot check, screenshots in iso/out/vm
-scripts/test-iso --install-test           # headless install onto a VM disk, then boot it
-scripts/test-iso --install-test --encrypt # the same, on an encrypted disk
 ```
 
 The ISO holds a copy of this repository, so it installs offline too.

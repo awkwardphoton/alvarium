@@ -5,6 +5,18 @@ on:
   pull_request:
 
 jobs:
+  update-page:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git python python-pillow python-gobject quickshell qt6-svg qt6-5compat qt6-multimedia qt6-declarative ttf-roboto ttf-roboto-mono
+      - uses: actions/checkout@v5
+      - name: Settings › System update, against a fake GitHub and pacman
+        run: |
+          useradd --create-home tester
+          chown -R tester: .
+          runuser -u tester -- env HOME=/home/tester scripts/tests/run-update-page-runtime
+
   test:
     runs-on: ubuntu-latest
     # Arch matches the desktop Alvarium runs on, including its Qt 6 version.

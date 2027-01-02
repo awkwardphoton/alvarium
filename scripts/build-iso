@@ -16,8 +16,6 @@
 # same until the installer changes, and on its GitHub step it lists the
 # releases and downloads the one you pick. Its own copy is what it installs
 # offline, and it says which release that is when built from a tag.
-#
-# Test it with scripts/test-iso.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$root/iso/out"
@@ -145,4 +143,3 @@ iso="$(ls -t "$out"/alvarium-*.iso | head -n1)"
 [[ "$owner" == root ]] || chown "$owner:" "$out" "$iso"
 rm -rf -- "$work"
 say "Built $iso ($(du -h "$iso" | cut -f1))"
-echo "Try it in a VM: scripts/test-iso $iso"
