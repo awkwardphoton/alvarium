@@ -2,8 +2,7 @@
 
 Each release is a tag on `main` (v1.0, v1.1, …) named after a plant, in
 alphabetical order. `scripts/release` takes a version's notes from its section
-here for the GitHub release. The install ISO isn't part of a release: it
-downloads the release you pick from GitHub.
+here for the GitHub release, which also carries the install ISO.
 
 ## Alvarium 1.0 · Agapanthus
 

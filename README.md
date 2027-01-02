@@ -25,9 +25,9 @@ releases arrive in Settings › System update. To work on Alvarium itself, clone
 repository there instead and run its `install.sh`; a clone follows `main` until
 you update it from Settings.
 
-Or install a whole new system from the Alvarium install ISO (`sudo
-scripts/build-iso`). It lists the
-[releases](https://github.com/awkwardphoton/alvarium/releases) on GitHub and
+Or install a whole new system from the Alvarium install ISO, attached to each
+[release](https://github.com/awkwardphoton/alvarium/releases) (or build one
+with `sudo scripts/build-iso`). Online, it lists the releases on GitHub and
 installs the one you pick, with that release's wallpaper. It can encrypt the disk.
 
 Set `ALVARIUM_DIR` to put Alvarium somewhere else, or `ALVARIUM_REPO` to clone it
