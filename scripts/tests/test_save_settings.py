@@ -18,6 +18,30 @@ class SaveSettingsTests(unittest.TestCase):
             'sounds': {'controls': False, 'notifications': True, 'volume': 0.55},
         })
 
+    def test_idle_assistant_and_pointer_settings_are_accepted(self):
+        # Settings saves these too; an unknown group used to fail every save.
+        settings.validate({
+            'idle': {'screenOffDelay': 0},
+            'assist': {'endpoint': 'http://127.0.0.1:5002/v1', 'model': '', 'serverUnit': 'koboldcpp', 'serverIdleStop': 600},
+            'pointer': {'introSeen': True},
+            'colors': {'mode': 'dark'},
+        })
+
+    def test_idle_assistant_and_pointer_settings_are_checked(self):
+        for bad in ({'idle': {'screenOffDelay': 45}}, {'idle': {'screenOffDelay': False}}, {'idle': {'other': 1}},
+                    {'assist': {'serverIdleStop': 90000}}, {'assist': {'serverIdleStop': 1.5}}, {'assist': {'endpoint': 5}},
+                    {'assist': {'model': 'x' * 5000}}, {'pointer': {'introSeen': 'yes'}}):
+            with self.assertRaises(ValueError, msg=bad):
+                settings.validate(bad)
+
+    def test_experimental_features_are_checked(self):
+        settings.validate({'experimental': {'enabled': {}}})
+        settings.validate({'experimental': {'enabled': {'live-notifications': True, 'other-one': False}}})
+        for bad in ({'enabled': []}, {'enabled': {'Live': True}}, {'enabled': {'-x': True}}, {'enabled': {'x': 1}},
+                    {'enabled': {f'f{index}': True for index in range(129)}}, {'other': {}}):
+            with self.assertRaises(ValueError, msg=bad):
+                settings.validate({'experimental': bad})
+
     def test_sound_settings_are_checked(self):
         for bad in ({'volume': 1.5}, {'volume': True}, {'controls': 'yes'}, {'chime': True}):
             with self.assertRaises(ValueError, msg=bad):

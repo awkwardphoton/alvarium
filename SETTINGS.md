@@ -50,6 +50,13 @@ Both updates run in their own session (`scripts/alvarium-update start …`) and
 report through `~/.local/state/alvarium/update-system.json` and
 `update-alvarium.json`, so they carry on while the shell reloads mid-update.
 
+**Experimental features**, below them, lists the parts of this release that are
+switched off until you try them, each with its own switch. They may change,
+break or go away in a later release; switches for features a release no longer
+has are ignored. They're listed in `experimental/features.json` and saved as
+`experimental.enabled` in settings.json; docs/EXPERIMENTAL-FEATURES.md explains
+adding and retiring one.
+
 Display and touch also sets screen sleep. Alvarium runs no idle daemon: the shell itself
 turns the displays off with Hyprland DPMS after **Turn off screen after**
 (`idle.screenOffDelay`, seconds, 0 = never, in `IdleControl.qml`) and locks after
