@@ -12,7 +12,7 @@ import "modules/remote"
 import "modules/lyrics"
 
 ShellRoot {
-    Component.onCompleted: {NotificationCenter.enabled=true;ShellSettings.initialise();ClipboardHistory.watching=true;}
+    Component.onCompleted: {NotificationCenter.enabled=true;LiveNotifications.enabled=true;ShellSettings.initialise();ClipboardHistory.watching=true;}
     SettingsApp {}
     // The Assistant app: chats, characters, memory and model.
     AssistantApp {}

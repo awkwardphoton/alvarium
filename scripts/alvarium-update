@@ -20,7 +20,8 @@
 
 State files: $ALVARIUM_UPDATE_STATE (default ~/.local/state/alvarium)/update-system.json
 and update-alvarium.json, each {"state": "running"|"done"|"failed", "steps",
-"log", "message", "notes", ...}.
+"log", "message", "notes", "activity", "progress", ...}. The same progress shows as a
+live notification while the shell runs (alvarium_live.py).
 
 For tests: ALVARIUM_UPDATE_CHECKOUT is the checkout (default: this one),
 ALVARIUM_UPDATE_REPO the GitHub repository, ALVARIUM_UPDATE_API the GitHub API
@@ -39,6 +40,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import alvarium_live
 
 HERE = Path(__file__).resolve().parent.parent
 CHECKOUT = Path(os.environ.get('ALVARIUM_UPDATE_CHECKOUT') or HERE)
@@ -308,11 +311,15 @@ def alvarium_status():
 # ---- Running an update ----------------------------------------------------------
 
 class Progress:
-    """The state file Settings watches, rewritten whole on every change."""
-    def __init__(self, kind, **fields):
+    """The state file Settings watches, rewritten whole on every change, and the
+    live notification that follows it."""
+    def __init__(self, kind, title, done, steps=0, **fields):
         self.path = STATE_DIR / f'update-{kind}.json'
+        self.title, self.done, self.expected = title, done, steps
+        shell = CHECKOUT / 'shell.qml'
+        self.live = alvarium_live.Live(f'{kind}-update', shell) if shell.exists() else None
         self.state = {'kind': kind, 'state': 'running', 'pid': os.getpid(), 'startedAt': int(time.time()),
-                      'steps': [], 'log': [], 'message': '', 'notes': [], **fields}
+                      'steps': [], 'log': [], 'message': '', 'notes': [], 'activity': 'Getting ready', 'progress': {}, **fields}
         self.save()
 
     def save(self):
@@ -321,12 +328,20 @@ class Progress:
         with os.fdopen(descriptor, 'w') as stream:
             json.dump(self.state, stream)
         os.replace(temporary, self.path)
+        if self.live and self.state['state'] == 'running':
+            open_settings = ['quickshell', 'ipc', '-p', str(CHECKOUT / 'shell.qml'), 'call', 'settings', 'openPage', 'update']
+            self.live.post(title=self.title, text=self.state['activity'], icon='system_update',
+                           progress=self.state['progress'], command=open_settings,
+                           actions=[{'label': 'Show details', 'command': open_settings}])
 
     def step(self, text):
         for step in self.state['steps']:
             if step['state'] == 'running':
                 step['state'] = 'done'
         self.state['steps'].append({'text': text, 'state': 'running'})
+        if self.expected:
+            done, total = len(self.state['steps']) - 1, max(self.expected, len(self.state['steps']))
+            self.state.update(activity=text, progress={'value': done, 'segments': [1] * total})
         self.log(text)
 
     def log(self, text):
@@ -344,11 +359,55 @@ class Progress:
                 step['state'] = 'done' if ok else 'failed'
         self.state.update(state='done' if ok else 'failed', message=message, finishedAt=int(time.time()))
         self.save()
+        if self.live:
+            self.live.end(title=self.done if ok else 'Update failed', failed=not ok,
+                          text=' '.join([message, *self.state['notes']]))
         return 0 if ok else 1
 
 
-def stream(progress, command, cwd=None):
-    """Runs a command, logging its output; returns its exit code."""
+class PacmanOutput:
+    """How far pacman is, from what it prints with --noprogressbar: how many
+    packages, each one it changes, then the hooks it runs at the end. It says
+    nothing useful while downloading, so until then the end isn't known."""
+    TOTAL = re.compile(r'^Packages \((\d+)\)')
+    PACKAGE = re.compile(r'^(installing|upgrading|reinstalling|downgrading|removing) (\S+?)\.\.\.$')
+    HOOK = re.compile(r'^\(\s*(\d+)/(\d+)\) ')
+    PHASES = {':: Synchronizing package databases': 'Checking for new versions',
+              ':: Retrieving packages': 'Downloading {count}',
+              ':: Running post-transaction hooks': 'Finishing up'}
+
+    def __init__(self):
+        self.total, self.changed, self.finishing = 0, 0, False
+
+    def read(self, line):
+        """(activity, progress) when the line changes them, or None."""
+        if match := self.TOTAL.match(line):
+            self.total = int(match[1])
+            return None
+        for start, activity in self.PHASES.items():
+            if line.startswith(start):
+                self.finishing = activity == 'Finishing up'
+                count = f'{self.total} package{"" if self.total == 1 else "s"}' if self.total else 'packages'
+                return activity.format(count=count), self.bar(0) if self.finishing else {}
+        if match := self.PACKAGE.match(line):
+            self.changed += 1
+            # Packages being replaced are removed on top of the count.
+            self.total = max(self.total, self.changed)
+            return f'{match[1].capitalize()} {match[2]} ({self.changed} of {self.total})', self.bar(0)
+        if self.finishing and (match := self.HOOK.match(line)):
+            return 'Finishing up', self.bar(int(match[1]) / max(1, int(match[2])))
+        return None
+
+    def bar(self, hooks):
+        # The packages take nine tenths of the bar, the hooks the rest.
+        packages = 1 if self.finishing else (self.changed - 1) / max(1, self.total)
+        return {'value': round(packages * 9 + hooks, 3), 'segments': [9, 1],
+                'tracker': 'settings' if self.finishing else 'package_2'}
+
+
+def stream(progress, command, cwd=None, output=None):
+    """Runs a command, logging its output; returns its exit code. `output` reads
+    progress out of its lines."""
     progress.log('$ ' + ' '.join(str(part) for part in command))
     try:
         process = subprocess.Popen([str(part) for part in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -357,7 +416,10 @@ def stream(progress, command, cwd=None):
         progress.log(f'{command[0]}: not installed')
         return 127
     for line in process.stdout:
-        progress.log(line.rstrip('\n'))
+        line = line.rstrip('\n')
+        if output and (change := output.read(line)):
+            progress.state.update(activity=change[0], progress=change[1])
+        progress.log(line)
     return process.wait()
 
 
@@ -377,14 +439,14 @@ def running(kind):
 
 
 def run_system():
-    progress = Progress('system')
+    progress = Progress('system', 'Updating system', 'System updated')
     before, _ = pacman_updates()
     restart = restart_names(before)
     progress.step('Update system packages')
     if (PACMAN_DB / 'db.lck').exists():
         return progress.finish(False, 'Another package manager is running (pacman\'s database is locked). Try again '
                                       'when it has finished.')
-    code = stream(progress, [*SUDO, 'pacman', '-Syu', '--noconfirm', '--noprogressbar'])
+    code = stream(progress, [*SUDO, 'pacman', '-Syu', '--noconfirm', '--noprogressbar'], output=PacmanOutput())
     if code == 126 and SUDO[:1] == ['pkexec']:
         return progress.finish(False, 'The administrator password wasn\'t given, so nothing was updated.')
     if code == 127 and SUDO[:1] == ['pkexec']:
@@ -404,7 +466,7 @@ def changed(old, new, *paths):
 
 
 def run_alvarium(tag):
-    progress = Progress('alvarium', tag=tag)
+    progress = Progress('alvarium', 'Updating Alvarium', 'Alvarium updated', steps=4, tag=tag)
     if not RELEASE_TAG.match(tag):
         return progress.finish(False, 'That isn\'t an Alvarium release.')
     state, problem = checkout_state()

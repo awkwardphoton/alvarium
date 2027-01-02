@@ -30,6 +30,8 @@ venv_suite "music metadata (python)" "$root/modules/music/.venv/bin/python" test
 if [[ -x "$qmltestrunner" ]]; then
     run "login (qml)" env QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
         timeout -k 2 120 "$qmltestrunner" -input "$root/sddm/tests"
+    run "live notifications (qml)" env QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+        timeout -k 2 60 "$qmltestrunner" -input "$root/scripts/tests/tst_live_notifications.qml"
     run "login renders" "$root/scripts/render-login"
 else
     printf '\n== qml\n-- skipped: %s not found\n' "$qmltestrunner"
