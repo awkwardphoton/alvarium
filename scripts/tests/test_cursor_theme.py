@@ -22,7 +22,7 @@ class CursorThemeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             target=Path(directory)/'cursor'
             bitmap=Image.new('RGBA',(24,24),(200,100,50,128))
-            module.compile_cursor(lib,target,[(24,bitmap,(4,4))])
+            module.compile_cursor(lib,target,[(24,bitmap,(4,4),0)])
             module.validate_cursor(lib,target,[24],[4,4])
             images=lib.XcursorFilenameLoadAllImages(str(target).encode())
             try:

@@ -22,6 +22,7 @@ games:x:50:
 """
 
 
+@unittest.skipIf(os.geteuid() == 0, 'as root, the account helper ignores the fake root and would change real accounts')
 class AlvariumAccountTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
