@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs the Settings › Experimental features test in a throwaway copy of this
+# checkout, so switching a feature on writes that copy's settings.json and
+# never yours (which a running shell would pick up).
+# EXPERIMENTAL_CAPTURE=<file.png> saves a screenshot with one switched on.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+copy="$(mktemp -d)"
+trap 'rm -rf "$copy"' EXIT
+# Tracked and new files; no venvs, caches or settings.
+git -C "$root" ls-files -z --cached --others --exclude-standard | (cd "$root" && tar --null -T - -cf -) | tar -xf - -C "$copy"
+cat >"$copy/experimental/features.json" <<'JSON'
+{"features": [
+  {"id": "alpha", "name": "Alpha", "description": "The first test feature."},
+  {"id": "beta", "name": "Beta", "description": "The second, which needs a reload.", "reload": true}
+]}
+JSON
+printf '%s\n' '{"features": []}' >"$copy/experimental/empty.json"
+# A switch saved for a feature that has gone since, and an idle setting,
+# which every save used to be refused for.
+printf '%s\n' '{"experimental": {"enabled": {"gone": true}}, "idle": {"screenOffDelay": 300}}' >"$copy/settings.json"
+cp "$root/scripts/tests/experimental-features-runtime.qml" "$copy/experimental-features-runtime.qml"
+output="$(timeout 40 quickshell -p "$copy/experimental-features-runtime.qml" 2>&1 || true)"
+if ! grep -q EXPERIMENTAL_FEATURES_RUNTIME_PASS <<<"$output"; then
+    grep -E "EXPERIMENTAL|ERROR|caused by|qml:" <<<"$output" >&2 || true
+    echo "experimental features runtime: FAIL" >&2
+    exit 1
+fi
+echo "experimental features runtime: PASS"

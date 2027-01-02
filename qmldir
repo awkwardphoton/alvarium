@@ -17,6 +17,7 @@ singleton PowerActions 1.0 PowerActions.qml
 singleton ElevationStyle 1.0 ElevationStyle.qml
 singleton ShelfStyle 1.0 ShelfStyle.qml
 singleton ShellSettings 1.0 ShellSettings.qml
+singleton ExperimentalFeatures 1.0 ExperimentalFeatures.qml
 singleton Casting 1.0 Casting.qml
 singleton Typography 1.0 Typography.qml
 singleton MaterialSymbols 1.0 MaterialSymbols.qml

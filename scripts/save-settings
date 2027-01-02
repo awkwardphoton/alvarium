@@ -40,6 +40,18 @@ def validate_widgets(widgets):
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError('Desktop widget placement out of range')
 
+# An experimental feature's id, as experimental/features.json lists it.
+FEATURE_ID = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
+
+
+def validate_experimental(enabled):
+    """The experimental features switched on: {id: true or false}."""
+    if not isinstance(enabled, dict) or len(enabled) > 128:
+        raise ValueError('Invalid experimental features')
+    for key, value in enabled.items():
+        if not FEATURE_ID.match(key) or not isinstance(value, bool):
+            raise ValueError('Invalid experimental feature')
+
 
 def validate(data):
     choices = {
@@ -50,22 +62,24 @@ def validate(data):
         ('lockscreen', 'clockFont'): {'calligraphy', 'flex', 'growth', 'handwriting', 'inflate', 'numOverlap'},
         ('lockscreen', 'autoLockDelay'): {0, 60, 120, 300, 600, 900, 1800},
         ('motion', 'scheme'): {'standard', 'expressive'},
+        ('idle', 'screenOffDelay'): {0, 60, 120, 300, 600, 900, 1800, 3600},
     }
     ranges = {('lockscreen', 'clockScale'): (0.75, 2), ('display', 'strength'): (0, 100), ('colors', 'contrast'): (-1, 1), ('shelf', 'opacity'): (0.1, 1),
               ('shelf', 'iconSpacing'): (0, 64), ('icons', 'iconFillRatio'): (0.3, 1),
               ('lockscreen', 'userImageRotationDuration'): (10000, 600000),
               ('lockscreen', 'screensaverPhotoDuration'): (5000, 300000), ('typography', 'fontScale'): (0.8, 1.5),
-              ('sounds', 'volume'): (0, 1)}
+              ('sounds', 'volume'): (0, 1), ('assist', 'serverIdleStop'): (0, 86400)}
     strings = {('colors', 'seedColor'), ('icons', 'activeShape'),
                ('lockscreen', 'userName'), ('lockscreen', 'userImage'), ('lockscreen', 'userImageShape'),
-               ('weather', 'location'), ('lockscreen', 'screensaverAlbum'), ('lockscreen', 'screensaverFolder')}
+               ('weather', 'location'), ('lockscreen', 'screensaverAlbum'), ('lockscreen', 'screensaverFolder'),
+               ('assist', 'endpoint'), ('assist', 'model'), ('assist', 'serverUnit')}
     if not isinstance(data, dict):
         raise ValueError('Settings must be an object')
     shapes = {path.stem for path in (Path(__file__).resolve().parent.parent / 'assets/shapes').glob('*.svg')} - {'preview'}
     shapes.add('circle')
     for group, values in data.items():
         if group not in {'colors', 'shelf', 'icons', 'lockscreen', 'display', 'quickSettings', 'notifications', 'weather', 'desktop',
-                         'motion', 'typography', 'sounds'} or not isinstance(values, dict):
+                         'motion', 'typography', 'sounds', 'idle', 'assist', 'pointer', 'experimental'} or not isinstance(values, dict):
             raise ValueError('Unknown settings group')
         for key, value in values.items():
             pair = (group, key)
@@ -75,16 +89,18 @@ def validate(data):
                     raise ValueError('Invalid quick settings tile order')
             elif pair == ('desktop', 'widgets'):
                 validate_widgets(value)
+            elif pair == ('experimental', 'enabled'):
+                validate_experimental(value)
             elif pair in {("colors", "workspaceColors"), ("colors", "customTheme"), ("display", "enabled"), ("notifications", "doNotDisturb"),
-                          ("motion", "reducedMotion"), ("sounds", "controls"), ("sounds", "notifications")}:
+                          ("motion", "reducedMotion"), ("sounds", "controls"), ("sounds", "notifications"), ("pointer", "introSeen")}:
                 if not isinstance(value, bool): raise ValueError("Expected a boolean")
             elif pair in choices:
-                if value not in choices[pair]: raise ValueError('Invalid choice')
+                if isinstance(value, bool) or value not in choices[pair]: raise ValueError('Invalid choice')
             elif pair in ranges:
                 low, high = ranges[pair]
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                     raise ValueError('Value outside permitted range')
-                if key in {'iconSpacing', 'userImageRotationDuration', 'screensaverPhotoDuration'} and int(value) != value:
+                if key in {'iconSpacing', 'userImageRotationDuration', 'screensaverPhotoDuration', 'serverIdleStop'} and int(value) != value:
                     raise ValueError('Expected an integer')
             elif pair in strings:
                 if not isinstance(value, str) or len(value) > 4096: raise ValueError('Invalid text')

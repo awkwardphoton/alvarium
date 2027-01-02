@@ -338,4 +338,5 @@ ColumnLayout {
             UpdateProgress { objectName: "alvariumProgress"; Layout.fillWidth: true; update: service.alvariumUpdate }
         }
     }
+    ExperimentalSection { Layout.fillWidth: true }
 }

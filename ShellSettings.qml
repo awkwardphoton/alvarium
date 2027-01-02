@@ -12,7 +12,8 @@ Scope {
     property bool loaded: false
     readonly property var targets: ({notifications: NotificationCenter, quickSettings: QuickSettingsStyle, colors: ColorSettings, shelf: ShelfStyle,
         icons: WindowIconOverrides, lockscreen: LockScreenStyle, display: NightLight, motion: Motion, typography: Units,
-        weather: Weather, desktop: DesktopStyle, sounds: SystemSounds, idle: IdleControl, assist: AssistService, pointer: MagicPointerState})
+        weather: Weather, desktop: DesktopStyle, sounds: SystemSounds, idle: IdleControl, assist: AssistService, pointer: MagicPointerState,
+        experimental: ExperimentalFeatures})
     readonly property var keys: ({
         notifications: ["doNotDisturb"],
         quickSettings: ["tileOrder"],
@@ -29,7 +30,8 @@ Scope {
         sounds: ["controls", "notifications", "volume"],
         idle: ["screenOffDelay"],
         assist: ["endpoint", "model", "serverUnit", "serverIdleStop"],
-        pointer: ["introSeen"]
+        pointer: ["introSeen"],
+        experimental: ["enabled"]
     })
     function initialise() {
         if (loaded) return;
