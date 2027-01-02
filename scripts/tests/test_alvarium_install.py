@@ -120,6 +120,43 @@ class DiskLayout(unittest.TestCase):
             self.assertEqual(parts[2][1] + parts[2][2], gib * 1024 - 1)
 
 
+    def test_encryption_covers_everything_but_boot(self):
+        disk = {'path': '/dev/test', 'size': 256 * 1024 * install_system.MIB, 'sectorSize': 512}
+        layout = install_system.disk_layout(disk, True, True, True)
+        self.assertEqual(layout['disk_encryption'], {'encryption_type': 'luks', 'lvm_volumes': [],
+                                                     'partitions': ['alvarium-root', 'alvarium-home']})
+        self.assertNotIn('disk_encryption', install_system.disk_layout(disk, True, True))
+
+    def test_encryption_dry_run_hides_the_password_and_leaves_out_the_splash(self):
+        disk = {'path': '/dev/test', 'size': 64 * 1024 * install_system.MIB, 'sectorSize': 512, 'bigEnough': True}
+        plan = {'disk': '/dev/test', 'eraseConfirmed': True, 'hostname': 'test', 'timezone': install_system.timezones()[0],
+                'user': {'login': 'tester', 'password': 'mine'}, 'rootPassword': 'roots', 'login': 'sddm',
+                'encrypt': True, 'diskPassword': 'a secret disk'}
+
+        def run(plan):
+            return subprocess.run([str(SCRIPTS / 'alvarium-install-system'), 'run', '--plan', '-', '--dry-run', '--fake-disk',
+                                   json.dumps(disk)], input=json.dumps(plan), capture_output=True, text=True)
+        result = run(plan)
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr)
+        self.assertIn('encryption_password', result.stdout)
+        self.assertNotIn('a secret disk', result.stdout)
+        self.assertNotIn('"splash"', result.stdout)
+        for bad in ('', 'short', 'pässword-long', None):
+            self.assertNotEqual(run({**plan, 'diskPassword': bad}).returncode, 0, bad)
+
+
+class Defaults(unittest.TestCase):
+    def test_sessions_hold_no_settings_for_one_monitor(self):
+        for name in ('adult', 'child', 'welcome'):
+            text = (ROOT / f'session/{name}.lua').read_text()
+            self.assertEqual(text.count('hl.monitor('), 1, name)
+            self.assertIn('scale    = "auto"', text)
+
+    def test_everything_the_session_opens_by_default_is_installed(self):
+        text = (ROOT / 'session/adult.lua').read_text()
+        self.assertIn('local fileManager = "/opt/alvarium/scripts/file-explorer"', text)
+
+
 class Keyboard(unittest.TestCase):
     def test_hypr_config_takes_the_chosen_layout(self):
         text = install.generated_hypr_config(install_system.xkb('gr'))

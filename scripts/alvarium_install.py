@@ -71,7 +71,8 @@ PACKAGES = [
     ('espeak-ng', 'optional', 'Spoken text in Kids Space'),
     ('tesseract', 'optional', 'Finding words in scanned books (Kids Space)'),
     ('tesseract-data-eng', 'optional', 'English for Tesseract'),
-    ('dolphin', 'optional', 'The file manager on Super+E'),
+    ('firefox', 'optional', 'A web browser'),
+    ('dolphin', 'optional', 'Another file manager, beside Alvarium Files'),
     # Added by the login screen choice.
     ('sddm', 'login', 'SDDM login screen'),
     ('greetd', 'login', 'Alvarium greeter'),

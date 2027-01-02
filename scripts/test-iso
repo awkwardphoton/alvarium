@@ -12,6 +12,8 @@ disk or this computer's boot: the VM gets its own disk image beside the ISO.
                                           boot that disk and check the login screen
   scripts/test-iso --check-disk           headless: boot the installed disk and
                                           check it (the last part of --install-test)
+  --encrypt                               with --install-test or --check-disk: an
+                                          encrypted disk
   --fresh                                 start from a blank VM disk
   --overlay                               with --install-test: use this checkout's
                                           install scripts, not the ISO's
@@ -46,6 +48,7 @@ TEST_USER = 'tester'
 # Only used inside the throwaway VM.
 TEST_PASSWORD = 'alvarium-test'
 TEST_ROOT_PASSWORD = 'alvarium-root-test'
+TEST_DISK_PASSWORD = 'alvarium disk test'
 
 
 def newest_iso():
@@ -187,6 +190,7 @@ INSTALL_SCRIPTS = ['scripts/alvarium-install-system', 'scripts/alvarium-install'
                    'scripts/alvarium_install.py', 'scripts/koboldcpp-run', 'scripts/install-plymouth-theme',
                    'scripts/uninstall-plymouth-theme', 'scripts/export-plymouth-theme']
 OVERLAY = []
+ENCRYPT = False
 
 
 def write_file(console, path, data):
@@ -289,7 +293,8 @@ def install_test(console):
             'rootPassword': TEST_ROOT_PASSWORD,
             'login': 'sddm', 'loginSync': True, 'optional': [], 'venvs': ['colors', 'icons'],
             'launchers': True, 'cursors': True, 'photo': '', 'separateHome': True,
-            'locale': 'en_GB.UTF-8', 'keyboard': 'gb'}
+            'locale': 'en_GB.UTF-8', 'keyboard': 'gb',
+            'encrypt': ENCRYPT, 'diskPassword': TEST_DISK_PASSWORD if ENCRYPT else ''}
     write_file(console, '/root/plan.json', json.dumps(plan))
     for name in OVERLAY:
         print(f'    using this checkout\'s {name}')
@@ -305,10 +310,20 @@ def install_test(console):
         raise RuntimeError('The install failed')
     print(shell(console, 'grep \'"id": "splash"\' /root/install.jsonl | tail -8; bootctl status 2>/dev/null | grep -i "oneshot\\|default"', 60)[1])
     # The installed system boots without a serial console; add one for the test.
-    status, output = shell(console, 'mount /dev/vda2 /mnt && mount /dev/vda1 /mnt/boot && '
-                           "sed -i '/^options/ s/$/ console=ttyS0,115200 console=tty0 plymouth.ignore-serial-consoles/' /mnt/boot/loader/entries/*.conf && "
+    # The last console= is where an encrypted disk asks for its password.
+    consoles = 'console=tty0 console=ttyS0,115200' if ENCRYPT else 'console=ttyS0,115200 console=tty0'
+    root = '/dev/vda2'
+    if ENCRYPT:
+        status, output = shell(console, f"printf %s '{TEST_DISK_PASSWORD}' | cryptsetup open /dev/vda2 checkroot --key-file -")
+        if status:
+            raise RuntimeError(f'The disk password does not open the disk: {output}')
+        root = '/dev/mapper/checkroot'
+    status, output = shell(console, f'mount {root} /mnt && mount /dev/vda1 /mnt/boot && '
+                           f"sed -i '/^options/ s/$/ {consoles} plymouth.ignore-serial-consoles/' /mnt/boot/loader/entries/*.conf && "
                            'cat /mnt/boot/loader/entries/*.conf; umount -R /mnt')
     print(output)
+    if ENCRYPT:
+        shell(console, 'cryptsetup close checkroot')
     console.send('poweroff\r')
     time.sleep(5)
 
@@ -320,6 +335,10 @@ def boot_disk_test(bios):
         vm = subprocess.Popen(machine(bios, True, sockets))
         try:
             console = Console(sockets, VM / 'serial.log')
+            if ENCRYPT:
+                console.expect(r'(?i)enter passphrase', 180)
+                console.send(TEST_DISK_PASSWORD + '\r')
+                print('    unlocked the disk at the console')
             # A frame a second through the boot, to catch the splash.
             for index in range(30):
                 console.screenshot(VM / f'disk-boot-{index:02}.png')
@@ -333,6 +352,7 @@ def boot_disk_test(bios):
                             'systemctl --failed --no-legend',
                             'cat /proc/cmdline; bootctl list --no-pager 2>/dev/null | grep -E "title|default|selected" | head -8',
                             'sleep 3; systemctl status --no-pager -n 3 alvarium-splash-confirm; ls /var/lib/alvarium 2>&1',
+                            'lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS',
                             'findmnt -no SOURCE,SIZE,FSTYPE / /home; df -h --output=target,size / /home',
                             'cat /etc/locale.conf /etc/vconsole.conf; grep -h Xkb /etc/X11/xorg.conf.d/00-keyboard.conf; grep -E "kb_(layout|variant)" ~/.config/hypr/hyprland.lua',
                             'ls ~/.config/alvarium/shell.qml ~/.config/hypr/hyprland.lua; ls -a ~/.config/alvarium | grep venv',
@@ -362,7 +382,10 @@ def main():
     parser.add_argument('--fresh', action='store_true')
     parser.add_argument('--overlay', action='store_true')
     parser.add_argument('--check-disk', action='store_true')
+    parser.add_argument('--encrypt', action='store_true')
     args = parser.parse_args()
+    global ENCRYPT
+    ENCRYPT = args.encrypt
     if args.overlay:
         OVERLAY.extend(INSTALL_SCRIPTS)
     prepare(args.fresh or (args.install_test and not args.check_disk))

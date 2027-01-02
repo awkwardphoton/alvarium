@@ -41,7 +41,8 @@ STAMP = datetime.now().strftime('%Y%m%d-%H%M%S')
 # id: (default, title, explanation, needs sudo, touches the boot path)
 PARTS = {
     'packages': (True, 'Core and recommended packages', 'pacman packages the shell and its apps use', True, False),
-    'optional-packages': (False, 'Optional packages', 'KDE Connect, GNOME Keyring, Kids Space speech and OCR, Dolphin', True, False),
+    'optional-packages': (False, 'Optional packages', 'KDE Connect, GNOME Keyring, Kids Space speech and OCR, Firefox, Dolphin', True, False),
+    'browser': (True, 'Web browser', 'Firefox, unless a browser is installed already', True, False),
     'hypr': (True, 'Hyprland config', '~/.config/hypr/hyprland.lua from session/adult.lua (the old one is backed up)', False, False),
     'colors': (True, 'Wallpaper colors', f'Python environment {VENVS["colors"][0]}', False, False),
     'icons': (True, 'Sharper Material Symbols', f'Python environment {VENVS["icons"][0]}', False, False),
@@ -207,6 +208,18 @@ def packages(job, groups):
     for name in missing:
         note(f'{name:30} {purposes[name]}')
     job.sudo(['pacman', '-S', '--needed', *(['--noconfirm'] if job.yes else []), *missing])
+
+
+BROWSERS = ('firefox', 'google-chrome-stable', 'google-chrome', 'chromium', 'brave', 'vivaldi-stable', 'opera',
+            'librewolf', 'zen-browser', 'microsoft-edge-stable', 'epiphany', 'falkon', 'qutebrowser')
+
+
+def browser(job):
+    found = next((name for name in BROWSERS if shutil.which(name)), None)
+    if found:
+        note(f'{found} is installed.')
+        return
+    job.sudo(['pacman', '-S', '--needed', *(['--noconfirm'] if job.yes else []), 'firefox'])
 
 
 def backend(job, plan):
@@ -391,10 +404,12 @@ def main():
         groups.add('optional')
     if groups:
         job.step('Packages', lambda: packages(job, groups))
+    if job.chosen['browser']:
+        job.step('Web browser', lambda: browser(job))
     if args.restore:
         job.step(f'Restore {args.restore}', lambda: restore(job, args.restore))
 
-    plan = {'venvs': [key for key in ('colors', 'icons', 'cast') if job.chosen[key]],
+    plan = {'packages': [], 'venvs': [key for key in ('colors', 'icons', 'cast') if job.chosen[key]],
             'hypr': 'replace' if job.chosen['hypr'] else 'keep',
             'launchers': job.chosen['launchers'], 'cursors': job.chosen['cursors']}
     if plan['venvs'] or plan['launchers'] or plan['cursors'] or job.chosen['hypr']:

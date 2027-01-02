@@ -22,6 +22,8 @@ games:x:50:
 """
 
 
+# As root the helper ignores the fake /etc and would create real accounts.
+@unittest.skipIf(os.geteuid() == 0, 'alvarium-account changes the real system when run as root')
 class AlvariumAccountTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

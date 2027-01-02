@@ -28,15 +28,7 @@ hl.monitor({
     output   = "",
     mode     = "preferred",
     position = "auto",
-    scale    = 1,
-})
-
--- Highest advertised refresh rate at the Acer VG270's native resolution.
-hl.monitor({
-    output = "HDMI-A-1",
-    mode = "1920x1080@74.97",
-    position = "auto",
-    scale = 1,
+    scale    = "auto",
 })
 
 
@@ -46,7 +38,7 @@ hl.monitor({
 
 -- Set programs that you use
 local terminal    = "kitty"
-local fileManager = "dolphin"
+local fileManager = "/opt/alvarium/scripts/file-explorer"
 local menu        = "/opt/alvarium/scripts/app-launcher"
 
 

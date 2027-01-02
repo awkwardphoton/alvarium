@@ -13,24 +13,25 @@ How the code is organised: [PROJECT-MAP.md](PROJECT-MAP.md). Settings:
 On a fresh Arch install with a user account that can use `sudo`:
 
 ```bash
-sudo pacman -S --needed git
+curl -fLO https://raw.githubusercontent.com/awkwardphoton/alvarium/main/install.sh
 ```
 
 ```bash
-git clone https://github.com/awkwardphoton/alvarium.git ~/.config/alvarium
+bash install.sh
 ```
 
-```bash
-~/.config/alvarium/install.sh
-```
+That puts the newest release in `~/.config/alvarium` and sets it up. Later
+releases arrive in Settings › System update. To work on Alvarium itself, clone the
+repository there instead and run its `install.sh`; a clone follows `main` until
+you update it from Settings.
 
 Or install a whole new system from the Alvarium install ISO (`sudo
 scripts/build-iso`). It lists the
 [releases](https://github.com/awkwardphoton/alvarium/releases) on GitHub and
-installs the one you pick, with that release's wallpaper. If you copy
-`install.sh` to the new computer on its own instead (a USB stick, say), running
-it clones Alvarium to `~/.config/alvarium` first; set `ALVARIUM_DIR` to put it
-elsewhere, or `ALVARIUM_REPO` to clone from somewhere else.
+installs the one you pick, with that release's wallpaper. It can encrypt the disk.
+
+Set `ALVARIUM_DIR` to put Alvarium somewhere else, or `ALVARIUM_REPO` to clone it
+from somewhere else.
 
 Coming from Strix, Alvarium's earlier name? `scripts/migrate-from-strix` shows
 what it would move (your checkout, data and Hyprland config, leaving `strix`
@@ -42,7 +43,8 @@ The installer walks you through it in the terminal:
    [scripts/alvarium_install.py](scripts/alvarium_install.py) with
    `sudo pacman -S --needed`: Hyprland, Quickshell, awww, PipeWire, grim,
    slurp, wf-recorder, mpv, ffmpeg, the Python modules the scripts import,
-   the Roboto and emoji fonts, and so on. Nothing comes from the AUR. Alvarium's
+   the Roboto and emoji fonts, and so on, plus Firefox if there is no browser
+   yet. Nothing comes from the AUR. Alvarium's
    own fonts (Google Sans Flex, Material Symbols) are in `assets/fonts`.
 2. **Your account.** Writes `~/.config/hypr/hyprland.lua` from
    [session/adult.lua](session/adult.lua), pointing at your checkout;

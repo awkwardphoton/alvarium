@@ -15,6 +15,10 @@ the default wallpaper.
 - Its own apps: Files, Music, Player, Studio, Jellyfin, Kids Space and the Muse
   assistant.
 - An install ISO that sets up Arch Linux with Alvarium, Tailscale and a
-  firewall, and lets you pick a release from GitHub without signing in.
-- Settings › System update for system packages and Alvarium releases.
+  firewall, can encrypt the disk, and lets you pick a release from GitHub without
+  signing in.
+- Settings › System update for system packages and Alvarium releases, including
+  any new packages a release needs.
+- A new account starts on the release's wallpaper, with Firefox, Kitty and Files on
+  the shelf and a display scale that suits the screen.
 - Coming from Strix: `scripts/migrate-from-strix` moves your account over.

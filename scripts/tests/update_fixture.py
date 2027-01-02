@@ -48,10 +48,18 @@ sys.exit(1)
 '''
 FAKE_CHECKUPDATES = '#!/bin/sh\ncat "$FIXTURE/updates.txt"\n[ -s "$FIXTURE/updates.txt" ] || exit 2\n'
 FAKE_YAY = '#!/bin/sh\n[ "$1" = -Qua ] && cat "$FIXTURE/aur.txt"\nexit 0\n'
-FAKE_PACMAN = ('#!/bin/sh\necho "pacman $*" >> "$FIXTURE/pacman.log"\n'
+FAKE_PACMAN = ('#!/bin/sh\n'
+               # -T prints the packages that are not installed.
+               'if [ "$1" = -T ]; then shift; for name in "$@"; do case " $(cat "$FIXTURE/installed.txt") " in\n'
+               '*" $name "*) ;; *) echo "$name" ;; esac; done; exit 127; fi\n'
+               '[ ! -e "$FIXTURE/pacman-fails" ] || { echo "error: failed retrieving file"; exit 1; }\necho "pacman $*" >> "$FIXTURE/pacman.log"\n'
                'echo ":: Starting full system upgrade..."\n: > "$FIXTURE/updates.txt"\n')
 # What a release ships for after the update: records being run.
 RELEASE_INSTALL = '#!/bin/sh\necho "alvarium-install $*" >> "$FIXTURE/install.log"\n'
+# The package list each release ships; juniper needs two new ones.
+PACKAGES = {'fern': [('quickshell', 'core'), ('grim', 'recommended')]}
+PACKAGES['ivy'] = PACKAGES['fern']
+PACKAGES['juniper'] = PACKAGES['ivy'] + [('newcore', 'core'), ('newtool', 'recommended'), ('extra', 'optional')]
 RELEASE_RELOAD = '#!/bin/sh\necho reloaded >> "$FIXTURE/install.log"\n'
 
 
@@ -76,6 +84,9 @@ def build(world):
     for index, (tag, *_rest) in enumerate(RELEASES):
         (work / 'VERSION').write_text(tag + '\n')
         (work / 'shell.txt').write_text(f'Alvarium {tag}\n')
+        (work / 'scripts').mkdir(exist_ok=True)
+        (work / 'scripts/alvarium_install.py').write_text(
+            f'PACKAGES = {[(name, group, "") for name, group in PACKAGES[tag]]!r}\n')
         if index >= 1:
             executable(work / 'scripts/alvarium-install', RELEASE_INSTALL)
             executable(work / 'scripts/reload-shell', RELEASE_RELOAD)
@@ -103,6 +114,8 @@ def build(world):
         + [{'tag_name': 'draft', 'name': 'Draft', 'published_at': None, 'prerelease': False, 'draft': True, 'body': ''}]))
     (world / 'updates.txt').write_text(UPDATES)
     (world / 'aur.txt').write_text(AUR)
+    # grim was turned down when Alvarium was installed.
+    (world / 'installed.txt').write_text('quickshell kitty')
     bin_dir = world / 'bin'
     executable(bin_dir / 'gh', FAKE_GH)
     executable(bin_dir / 'checkupdates', FAKE_CHECKUPDATES)
